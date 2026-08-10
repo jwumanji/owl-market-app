@@ -110,6 +110,8 @@ test("JustTCG cursor uses one-set invocations and deterministic keyset paginatio
   assert.match(route, /export const maxDuration = 300/);
   assert.match(route, /const LOCK_TTL_MS = 10 \* 60 \* 1000/);
   assert.match(route, /const CURSOR_SETS_PER_INVOCATION = 1/);
+  assert.match(route, /retryJustTcgOperation/);
+  assert.match(route, /if \(result\.errors\.length > 0\)/);
   assert.match(route, /\.order\("id", \{ ascending: true \}\)/);
   assert.match(route, /query\.gt\("id", afterId\)/);
   assert.doesNotMatch(route, /\.range\(offset, offset \+ PAGE - 1\)/);

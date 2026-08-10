@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase-server";
 import { JustTCG } from "justtcg-js";
 import { fetchSets as fetchJustTcgSets } from "@/lib/justtcg";
+import { retryJustTcgOperation } from "@/lib/justtcg-retry";
 import { refreshPublicGameSummaries } from "@/lib/public-page-summaries";
 import {
   ONE_PIECE_JUSTTCG_GAME_SLUG,
@@ -121,11 +122,16 @@ async function syncOnePiecePrices(request: Request) {
 
   let availableJustTcgSlugs: Set<string>;
   try {
-    const providerSets = await fetchJustTcgSets();
+    const providerSets = await retryJustTcgOperation(() => fetchJustTcgSets());
     availableJustTcgSlugs = new Set(providerSets.map((set) => set.id).filter(Boolean));
   } catch (error) {
+    const message = error instanceof Error ? error.message : "Failed to load JustTCG sets.";
+    console.error("[cron:justtcg] set discovery failed", {
+      game: game.slug,
+      error: message,
+    });
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to load JustTCG sets." },
+      { error: message },
       { status: 502 }
     );
   }
@@ -289,6 +295,10 @@ async function syncByCursor(
         dualWriteEnabled,
       });
       results.push(result);
+      if (result.errors.length > 0) {
+        fatalError = `Set ${result.code} completed with ${result.errors.length} error(s)`;
+        break;
+      }
       processedForCursor++;
     }
   } catch (error) {
@@ -311,6 +321,15 @@ async function syncByCursor(
   const summaries = completedCycle && !fatalError
     ? await tryRefreshPublicSummaries(supabase, gameId)
     : { refreshed: false, deferred: true };
+
+  if (fatalError) {
+    console.error("[cron:justtcg] price sync failed", {
+      game: gameSlug,
+      startIndex,
+      setCode: results.at(-1)?.code ?? null,
+      errors: errorCount,
+    });
+  }
 
   return NextResponse.json(
     {
@@ -710,14 +729,14 @@ async function syncOneSet(
     let hasMore = true;
 
     while (hasMore) {
-      const response = await client.v1.cards.get({
-        game: GAME,
-        set: justTcgSlug,
-        include_statistics: ["7d", "30d"],
-        include_null_prices: false,
-        limit,
-        offset,
-      });
+      const response = await retryJustTcgOperation(() => client.v1.cards.get({
+          game: GAME,
+          set: justTcgSlug,
+          include_statistics: ["7d", "30d"],
+          include_null_prices: false,
+          limit,
+          offset,
+        }));
 
       const cards = response.data;
       if (!cards || cards.length === 0) break;
