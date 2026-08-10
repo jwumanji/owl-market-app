@@ -117,10 +117,11 @@ test("JustTCG cursor uses one-set invocations and deterministic keyset paginatio
   const onePiecePriceCrons = vercel.crons.filter((cron) =>
     cron.path.startsWith("/api/sync/justtcg?game=one_piece")
   );
-  assert.equal(onePiecePriceCrons.length, 4);
+  assert.equal(onePiecePriceCrons.length, 1);
   for (const cron of onePiecePriceCrons) {
     assert.match(cron.path, /[?&]maxSets=1(?:&|$)/);
     assert.doesNotMatch(cron.path, /[?&]maxSets=4(?:&|$)/);
+    assert.equal(cron.schedule, "0 * * * *");
   }
 
   assert.match(

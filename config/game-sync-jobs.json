@@ -7,7 +7,7 @@
       "provider": "justtcg",
       "kind": "pricing",
       "path": "/api/sync/justtcg?game=one_piece&cursor=1&maxSets=1",
-      "schedules": ["0 0 * * *", "0 6 * * *", "0 12 * * *", "0 18 * * *"]
+      "schedules": ["0 * * * *"]
     },
     {
       "id": "one_piece.justtcg.sealed_prices",
@@ -39,7 +39,7 @@
       "provider": "justtcg",
       "kind": "pricing",
       "path": "/api/sync/justtcg?game=lorcana",
-      "schedules": ["45 * * * *"]
+      "schedules": ["45 */6 * * *"]
     },
     {
       "id": "one_piece.justtcg.price_history",
