@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase-server";
 import { resolveOnePieceSyncGame } from "@/lib/games/one-piece/sync-scope";
-import { fetchSoldListings } from "@/lib/scrapingdog-ebay";
+import {
+  fetchSoldListings,
+  ScrapingdogEbayError,
+} from "@/lib/scrapingdog-ebay";
 import { gradeLabelForTier, parseGrade } from "@/lib/ebay-stats";
 import {
   readProviderSyncState,
@@ -9,8 +12,9 @@ import {
   type ProviderSyncScope,
 } from "@/lib/provider-sync-state";
 
-// Vercel Hobby: 10s default, this raises it to 60s
-export const maxDuration = 60;
+// Ten sequential provider calls can legitimately take longer than one minute.
+// Keep enough time to persist the cursor and the provider health state.
+export const maxDuration = 300;
 
 // Priority rarities worth pulling eBay sold comps for. These are stored as
 // plain strings on cards.rarity (see MarketsPageContent PREMIUM_RARITIES).
@@ -212,6 +216,8 @@ async function syncEbay(request: Request) {
   let cardsProcessed = 0;
   let salesUpserted = 0;
   let skippedLowPrice = 0;
+  let providerBlocked = false;
+  let providerStatus: number | null = null;
 
   for (let i = 0; i < cardList.length; i++) {
     const card = cardList[i];
@@ -274,7 +280,16 @@ async function syncEbay(request: Request) {
       }
       cardsProcessed++;
     } catch (err) {
-      errors.push(`${query}: ${err instanceof Error ? err.message : String(err)}`);
+      const message = err instanceof Error ? err.message : String(err);
+      errors.push(`${query}: ${message}`);
+      if (
+        err instanceof ScrapingdogEbayError &&
+        [401, 403, 429].includes(err.status)
+      ) {
+        providerBlocked = true;
+        providerStatus = err.status;
+        break;
+      }
     }
   }
 
@@ -286,10 +301,16 @@ async function syncEbay(request: Request) {
   let completedCycles = cursorState.completedCycles ?? 0;
 
   if (cursorMode && totalCards !== null) {
-    const advanced = startOffset + cardList.length;
-    wrapped = cardList.length === 0 || advanced >= totalCards;
-    nextOffset = wrapped ? 0 : advanced;
-    if (wrapped) completedCycles += 1;
+    if (providerBlocked) {
+      // Do not skip cards while the provider account is unavailable. The same
+      // batch should retry as soon as credentials/quota are restored.
+      nextOffset = startOffset;
+    } else {
+      const advanced = startOffset + cardList.length;
+      wrapped = cardList.length === 0 || advanced >= totalCards;
+      nextOffset = wrapped ? 0 : advanced;
+      if (wrapped) completedCycles += 1;
+    }
 
     const writeErr = await writeEbayCursor(supabase, game.id, {
       nextOffset,
@@ -304,7 +325,7 @@ async function syncEbay(request: Request) {
     nextOffset = cardList.length === limit ? startOffset + limit : null;
   }
 
-  return NextResponse.json({
+  const payload = {
     provider: "scrapingdog-ebay",
     game: game.slug,
     rarities: PRIORITY_RARITIES,
@@ -318,9 +339,21 @@ async function syncEbay(request: Request) {
     nextOffset,
     wrapped,
     completedCycles,
+    providerBlocked,
+    providerStatus,
     errors: errors.length,
     errorSample: errors.slice(0, 10),
-  });
+  };
+
+  if (providerBlocked) {
+    console.error("[cron:ebay] provider account unavailable", {
+      game: game.slug,
+      startOffset,
+      providerStatus,
+    });
+  }
+
+  return NextResponse.json(payload, { status: providerBlocked ? 502 : 200 });
 }
 
 export { syncEbay as GET, syncEbay as POST };
