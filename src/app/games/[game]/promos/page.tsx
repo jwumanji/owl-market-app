@@ -1,7 +1,11 @@
-import { redirect } from "next/navigation";
-import { gamePath } from "@/lib/game-routes";
+import { publicGameStaticParams } from "@/lib/static-game-params";
+import GameCatalogPage from "../catalog/page";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 3600;
+
+export function generateStaticParams() {
+  return publicGameStaticParams();
+}
 
 export default async function GamePromosPage(
   props: {
@@ -9,5 +13,8 @@ export default async function GamePromosPage(
   }
 ) {
   const params = await props.params;
-  redirect(`${gamePath(params.game, "/catalog")}?variant=PROMO`);
+  return GameCatalogPage({
+    params: Promise.resolve(params),
+    searchParams: Promise.resolve({ variant: "PROMO" }),
+  });
 }

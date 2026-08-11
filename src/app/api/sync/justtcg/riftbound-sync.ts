@@ -7,6 +7,15 @@ import {
   type JustTCGCard,
   type JustTCGSet,
 } from "@/lib/justtcg";
+import { retryJustTcgOperation } from "@/lib/justtcg-retry";
+import {
+  classifyProviderFailure,
+  clearProviderFailure,
+  providerFailureHttpStatus,
+  providerRetryDelaySeconds,
+  recordProviderFailure,
+  type ProviderFailureState,
+} from "@/lib/provider-failure";
 import {
   RIFTBOUND_JUSTTCG_GAME_SLUG,
   classifyRiftboundUnmatchedCard,
@@ -45,7 +54,7 @@ const FIRST_INCREMENTAL_LOOKBACK_SECONDS = 6 * 60 * 60;
 
 type SyncMode = "full" | "incremental";
 
-interface CursorState {
+interface CursorState extends ProviderFailureState {
   nextIndex?: number;
   completedCycles?: number;
   totalSets?: number;
@@ -321,22 +330,122 @@ export async function syncRiftboundJustTcg(request: Request) {
     );
   }
 
-  let providerSets: JustTCGSet[];
-  try {
-    providerSets = (await fetchSets(RIFTBOUND_JUSTTCG_GAME_SLUG)).sort((a, b) =>
-      a.id.localeCompare(b.id)
-    );
-  } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "JustTCG set discovery failed" },
-      { status: 502 }
-    );
-  }
-
   const syncMode: SyncMode =
     searchParams.get("mode") === "incremental" ? "incremental" : "full";
   const setsParam = searchParams.get("sets");
   const cursorMode = searchParams.get("cursor") === "1" || syncMode === "incremental";
+  const reset = searchParams.get("reset") === "1";
+  let cursor: CursorState = {};
+  let lockOwner: string | null = null;
+
+  // Scheduled jobs own their scoped cursor before provider discovery. The
+  // provider set count is not known yet, so preserve the existing index until
+  // discovery succeeds and it can be normalized safely.
+  if (!setsParam && cursorMode) {
+    const acquired = await acquireProviderSyncState<CursorState>({
+      supabase,
+      scope: syncScope(game.id, syncMode),
+      lockTtlMs: LOCK_TTL_MS,
+      reset,
+      resetState: () => ({ nextIndex: 0, completedCycles: 0, totalSets: 0 }),
+      normalizeState: (state) => state,
+    });
+    if (acquired.error) {
+      return NextResponse.json(acquired.error, { status: acquired.status ?? 500 });
+    }
+    if (acquired.locked || !acquired.lockOwner) {
+      return NextResponse.json(
+        {
+          status: "already_running",
+          error: "Riftbound JustTCG sync is already running",
+          lockedAt: acquired.row?.locked_at,
+        },
+        { status: 202 }
+      );
+    }
+    cursor = acquired.state;
+    lockOwner = acquired.lockOwner;
+
+    const retryAfterSeconds = reset ? 0 : providerRetryDelaySeconds(cursor);
+    if (retryAfterSeconds > 0) {
+      const stateReleaseError = await releaseProviderSyncState({
+        supabase,
+        scope: syncScope(game.id, syncMode),
+        lockOwner,
+        state: cursor,
+      });
+      if (stateReleaseError) {
+        return NextResponse.json(
+          {
+            status: "state_release_failed",
+            error: stateReleaseError,
+            cursorDurable: false,
+            nextCursor: null,
+          },
+          { status: 500 }
+        );
+      }
+      return NextResponse.json(
+        {
+          provider: "justtcg",
+          game: RIFTBOUND_DB_SLUG,
+          mode: syncMode,
+          status: "deferred",
+          reason: "provider_backoff",
+          failureKind: cursor.lastFailureKind ?? "unknown",
+          providerBlocked: cursor.providerBlocked === true,
+          retryNotBefore: cursor.retryNotBefore,
+          nextIndex: cursor.nextIndex ?? 0,
+          cursorDurable: true,
+        },
+        { status: 202, headers: { "retry-after": String(retryAfterSeconds) } }
+      );
+    }
+  }
+
+  let providerSets: JustTCGSet[];
+  try {
+    providerSets = (
+      await retryJustTcgOperation(() => fetchSets(RIFTBOUND_JUSTTCG_GAME_SLUG))
+    ).sort((a, b) => a.id.localeCompare(b.id));
+  } catch (error) {
+    const failure = classifyProviderFailure(error);
+    const message = error instanceof Error ? error.message : "JustTCG set discovery failed";
+    let stateReleaseError: string | null = null;
+    let retryNotBefore: string | null = null;
+    if (lockOwner) {
+      const failedState = recordProviderFailure(
+        { ...cursor, lastRunAt: new Date().toISOString(), lastError: message },
+        failure
+      );
+      retryNotBefore = failedState.retryNotBefore;
+      stateReleaseError = await releaseProviderSyncState({
+        supabase,
+        scope: syncScope(game.id, syncMode),
+        lockOwner,
+        state: failedState,
+      });
+    }
+    return NextResponse.json(
+      {
+        status: stateReleaseError
+          ? "state_release_failed"
+          : failure.providerBlocked
+            ? "blocked"
+            : "provider_error",
+        error: message,
+        failureKind: failure.kind,
+        providerBlocked: failure.providerBlocked,
+        providerStatus: failure.status,
+        retryNotBefore,
+        stateReleaseError,
+        cursorDurable: lockOwner ? !stateReleaseError : null,
+        nextCursor: null,
+      },
+      { status: stateReleaseError ? 500 : providerFailureHttpStatus(failure) }
+    );
+  }
+
   if (!setsParam && !cursorMode) {
     return NextResponse.json({
       provider: "justtcg",
@@ -347,31 +456,11 @@ export async function syncRiftboundJustTcg(request: Request) {
   }
 
   const runStartedAt = new Date();
-  let cursor: CursorState = {};
-  let lockOwner: string | null = null;
   let selectedSets: JustTCGSet[] = [];
   if (setsParam) {
     selectedSets = selectRequestedSets(providerSets, setsParam);
   } else {
-    const acquired = await acquireProviderSyncState<CursorState>({
-      supabase,
-      scope: syncScope(game.id, syncMode),
-      lockTtlMs: LOCK_TTL_MS,
-      reset: searchParams.get("reset") === "1",
-      resetState: () => ({ nextIndex: 0, completedCycles: 0, totalSets: providerSets.length }),
-      normalizeState: (state) => normalizeCursor(state, providerSets.length),
-    });
-    if (acquired.error) {
-      return NextResponse.json(acquired.error, { status: acquired.status ?? 500 });
-    }
-    if (acquired.locked || !acquired.lockOwner) {
-      return NextResponse.json(
-        { error: "Riftbound JustTCG sync is already running", lockedAt: acquired.row?.locked_at },
-        { status: 409 }
-      );
-    }
-    cursor = acquired.state;
-    lockOwner = acquired.lockOwner;
+    cursor = normalizeCursor(cursor, providerSets.length);
     const maxSets = clampInt(
       searchParams.get("maxSets"),
       syncMode === "incremental" ? providerSets.length : DEFAULT_MAX_SETS,
@@ -393,15 +482,24 @@ export async function syncRiftboundJustTcg(request: Request) {
       : null;
 
   if (selectedSets.length === 0) {
-    if (lockOwner) {
-      await releaseProviderSyncState({
-        supabase,
-        scope: syncScope(game.id, syncMode),
-        lockOwner,
-        state: { ...cursor, nextIndex: 0, totalSets: providerSets.length },
-      });
-    }
-    return NextResponse.json({ error: "No matching JustTCG Riftbound sets found" }, { status: 404 });
+    const stateReleaseError = lockOwner
+      ? await releaseProviderSyncState({
+          supabase,
+          scope: syncScope(game.id, syncMode),
+          lockOwner,
+          state: { ...cursor, nextIndex: 0, totalSets: providerSets.length },
+        })
+      : null;
+    return NextResponse.json(
+      {
+        status: stateReleaseError ? "state_release_failed" : "not_found",
+        error: stateReleaseError ?? "No matching JustTCG Riftbound sets found",
+        stateReleaseError,
+        cursorDurable: lockOwner ? !stateReleaseError : null,
+        nextCursor: null,
+      },
+      { status: stateReleaseError ? 500 : 404 }
+    );
   }
 
   const ingestRunId = randomUUID();
@@ -422,19 +520,28 @@ export async function syncRiftboundJustTcg(request: Request) {
     counts: {},
   });
   if (runError) {
-    if (lockOwner) {
-      await releaseProviderSyncState({
-        supabase,
-        scope: syncScope(game.id, syncMode),
-        lockOwner,
-        state: {
-          ...cursor,
-          lastRunAt: new Date().toISOString(),
-          lastError: runError.message,
-        },
-      });
-    }
-    return NextResponse.json({ error: runError.message }, { status: 500 });
+    const stateReleaseError = lockOwner
+      ? await releaseProviderSyncState({
+          supabase,
+          scope: syncScope(game.id, syncMode),
+          lockOwner,
+          state: {
+            ...cursor,
+            lastRunAt: new Date().toISOString(),
+            lastError: runError.message,
+          },
+        })
+      : null;
+    return NextResponse.json(
+      {
+        status: stateReleaseError ? "state_release_failed" : "failed",
+        error: runError.message,
+        stateReleaseError,
+        cursorDurable: lockOwner ? !stateReleaseError : null,
+        nextCursor: null,
+      },
+      { status: 500 }
+    );
   }
 
   try {
@@ -482,9 +589,11 @@ export async function syncRiftboundJustTcg(request: Request) {
     for (const set of selectedSets) {
       cardsBySet.set(
         set.id,
-        await fetchCardsBySet(set.id, RIFTBOUND_JUSTTCG_GAME_SLUG, {
-          updatedAfter,
-        })
+        await retryJustTcgOperation(() =>
+          fetchCardsBySet(set.id, RIFTBOUND_JUSTTCG_GAME_SLUG, {
+            updatedAfter,
+          })
+        )
       );
     }
 
@@ -817,7 +926,7 @@ export async function syncRiftboundJustTcg(request: Request) {
         ? 0
         : (cursor.nextIndex ?? 0) + selectedSets.length;
     const wrapped = nextIndexRaw >= providerSets.length;
-    const nextState: CursorState = {
+    const nextState: CursorState = clearProviderFailure({
       ...cursor,
       nextIndex: wrapped ? 0 : nextIndexRaw,
       completedCycles: (cursor.completedCycles ?? 0) + (wrapped ? 1 : 0),
@@ -829,7 +938,7 @@ export async function syncRiftboundJustTcg(request: Request) {
       lastMatchedCards: matchedCards.length,
       lastUnmatchedCards: unmatchedCards.length,
       lastError: null,
-    };
+    });
 
     const counts = {
       sets_fetched: selectedSets.length,
@@ -868,32 +977,39 @@ export async function syncRiftboundJustTcg(request: Request) {
       });
     }
 
-    return NextResponse.json({
-      provider: "justtcg",
-      game: RIFTBOUND_DB_SLUG,
-      sourceGameSlug: RIFTBOUND_JUSTTCG_GAME_SLUG,
-      mode: syncMode,
-      updatedAfter,
-      pricesPublished: publishPrices,
-      ingestRunId,
-      sets: selectedSets.map((set) => set.id),
-      counts,
-      unmatchedSample: unmatchedCards.slice(0, 10).map((card) => ({
-        id: justTcgCardExternalId(card),
-        name: card.name,
-        number: card.number,
-        set: card.set,
-        tcgplayerId: card.tcgplayerId,
-      })),
-      conflicts: {
-        cards: cardIdentityConflicts.slice(0, 10),
-        sets: setIdentityConflicts.slice(0, 10),
+    return NextResponse.json(
+      {
+        provider: "justtcg",
+        game: RIFTBOUND_DB_SLUG,
+        sourceGameSlug: RIFTBOUND_JUSTTCG_GAME_SLUG,
+        mode: syncMode,
+        status: releaseError ? "state_release_failed" : "completed",
+        updatedAfter,
+        pricesPublished: publishPrices,
+        ingestRunId,
+        sets: selectedSets.map((set) => set.id),
+        counts,
+        unmatchedSample: unmatchedCards.slice(0, 10).map((card) => ({
+          id: justTcgCardExternalId(card),
+          name: card.name,
+          number: card.number,
+          set: card.set,
+          tcgplayerId: card.tcgplayerId,
+        })),
+        conflicts: {
+          cards: cardIdentityConflicts.slice(0, 10),
+          sets: setIdentityConflicts.slice(0, 10),
+        },
+        cursorDurable: lockOwner ? !releaseError : null,
+        nextCursor: releaseError ? null : lockOwner ? nextState : null,
+        releaseError,
       },
-      nextCursor: lockOwner ? nextState : null,
-      releaseError,
-    });
+      { status: releaseError ? 500 : 200 }
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const isProviderFailure = /justtcg\s+\d{3}|fetch failed|econn|timed? ?out|network/i.test(message);
+    const failure = isProviderFailure ? classifyProviderFailure(error) : null;
     await supabase
       .from("source_ingest_runs")
       .update({
@@ -903,14 +1019,45 @@ export async function syncRiftboundJustTcg(request: Request) {
       })
       .eq("id", ingestRunId)
       .eq("game_id", game.id);
+    let stateReleaseError: string | null = null;
     if (lockOwner) {
-      await releaseProviderSyncState({
+      stateReleaseError = await releaseProviderSyncState({
         supabase,
         scope: syncScope(game.id, syncMode),
         lockOwner,
-        state: { ...cursor, lastRunAt: new Date().toISOString(), lastError: message },
+        state: failure
+          ? recordProviderFailure(
+              { ...cursor, lastRunAt: new Date().toISOString(), lastError: message },
+              failure
+            )
+          : { ...cursor, lastRunAt: new Date().toISOString(), lastError: message },
       });
     }
-    return NextResponse.json({ error: message, ingestRunId }, { status: 500 });
+    return NextResponse.json(
+      {
+        status: stateReleaseError
+          ? "state_release_failed"
+          : failure
+            ? failure.providerBlocked
+              ? "blocked"
+              : "provider_error"
+            : "failed",
+        error: message,
+        ingestRunId,
+        failureKind: failure?.kind ?? "internal",
+        providerBlocked: failure?.providerBlocked ?? false,
+        providerStatus: failure?.status ?? null,
+        stateReleaseError,
+        cursorDurable: lockOwner ? !stateReleaseError : null,
+        nextCursor: null,
+      },
+      {
+        status: stateReleaseError
+          ? 500
+          : failure
+            ? providerFailureHttpStatus(failure)
+            : 500,
+      }
+    );
   }
 }

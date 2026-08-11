@@ -75,6 +75,45 @@ const INVENTORY_SELECT = `
 
 const ORDER_SELECT = "id, nickname, customer_name, shipping_label, marked_shipped, tracking_number, sale_channel, sold_date, sold_price, created_at, updated_at";
 const LEGACY_ORDER_SELECT = "id, nickname, customer_name, shipping_label, marked_shipped, tracking_number, created_at, updated_at";
+const DATABASE_PAGE_SIZE = 500;
+const ID_QUERY_CHUNK_SIZE = 100;
+
+type QueryError = { message: string };
+type QueryPage<T> = { data: T[] | null; error: QueryError | null };
+type CompleteQuery<T> = { data: T[]; error: QueryError | null };
+
+async function fetchPagedRows<T>(
+  loadPage: (from: number, to: number) => PromiseLike<QueryPage<T>>
+): Promise<CompleteQuery<T>> {
+  const rows: T[] = [];
+
+  for (let from = 0; ; from += DATABASE_PAGE_SIZE) {
+    const result = await loadPage(from, from + DATABASE_PAGE_SIZE - 1);
+    if (result.error) return { data: [], error: result.error };
+
+    const page = result.data ?? [];
+    rows.push(...page);
+    if (page.length < DATABASE_PAGE_SIZE) break;
+  }
+
+  return { data: rows, error: null };
+}
+
+async function fetchRowsForIdChunks<T>(
+  ids: string[],
+  loadPage: (ids: string[], from: number, to: number) => PromiseLike<QueryPage<T>>
+): Promise<CompleteQuery<T>> {
+  const rows: T[] = [];
+
+  for (let index = 0; index < ids.length; index += ID_QUERY_CHUNK_SIZE) {
+    const idChunk = ids.slice(index, index + ID_QUERY_CHUNK_SIZE);
+    const result = await fetchPagedRows((from, to) => loadPage(idChunk, from, to));
+    if (result.error) return { data: [], error: result.error };
+    rows.push(...result.data);
+  }
+
+  return { data: rows, error: null };
+}
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "Unknown error";
@@ -141,32 +180,45 @@ async function hydrateInventoryRows(rows: InventoryQueryRow[], gameId: string): 
   const customCardIds = Array.from(new Set(rows.map((row) => row.custom_card_id).filter(Boolean))) as string[];
   const supabase = createServiceClient();
   let cardMap = new Map<string, CardLookupRow>();
-  let customCardMap = new Map<string, PrivateCustomCardRow>();
+  const customCardMap = new Map<string, PrivateCustomCardRow>();
 
   if (cardIds.length > 0) {
-    const cardsRes = await supabase
-      .from("cards")
-      .select(`
-        id, name, image_url, image_url_small, card_number,
-        sets!cards_set_game_fk (code)
-      `)
-      .eq("game_id", gameId)
-      .in("id", cardIds);
+    const cardsRes = await fetchRowsForIdChunks<CardLookupRow>(
+      cardIds,
+      (idChunk, from, to) => supabase
+        .from("cards")
+        .select(`
+          id, name, image_url, image_url_small, card_number,
+          sets!cards_set_game_fk (code)
+        `)
+        .eq("game_id", gameId)
+        .in("id", idChunk)
+        .order("id")
+        .range(from, to)
+    );
 
     if (cardsRes.error) {
       throw new Error(cardsRes.error.message);
     }
 
-    cardMap = new Map(((cardsRes.data ?? []) as unknown as CardLookupRow[]).map((card) => [card.id, card]));
+    cardMap = new Map(cardsRes.data.map((card) => [card.id, card]));
   }
 
   if (customCardIds.length > 0) {
     const currentUser = await getCurrentAdminUser();
-    const customCardsRes = await loadPrivateCustomCardsByIds(supabase, currentUser?.id ?? null, customCardIds, gameId);
-    if (customCardsRes.error && !isMissingPrivateCustomCardsError(customCardsRes.error)) {
-      throw new Error(customCardsRes.error.message);
+    for (let index = 0; index < customCardIds.length; index += ID_QUERY_CHUNK_SIZE) {
+      const customCardsRes = await loadPrivateCustomCardsByIds(
+        supabase,
+        currentUser?.id ?? null,
+        customCardIds.slice(index, index + ID_QUERY_CHUNK_SIZE),
+        gameId
+      );
+      if (customCardsRes.error) {
+        if (isMissingPrivateCustomCardsError(customCardsRes.error)) break;
+        throw new Error(customCardsRes.error.message);
+      }
+      for (const [id, card] of customCardsRes.cards) customCardMap.set(id, card);
     }
-    customCardMap = customCardsRes.cards;
   }
 
   return rows.map((row) => toInventoryItem(row, cardMap, customCardMap));
@@ -176,16 +228,19 @@ export async function loadOrderInventory(currentOrderId?: string, game?: string 
   try {
     const supabase = createServiceClient();
     const gameId = await resolveDefaultGameId(supabase, game);
-    const assignedRes = await supabase
+    const assignedRes = await fetchPagedRows<OrderItemRow>((from, to) => supabase
       .from("customer_order_items")
       .select("order_id, inventory_item_id")
-      .eq("game_id", gameId);
+      .eq("game_id", gameId)
+      .order("order_id")
+      .order("inventory_item_id")
+      .range(from, to));
 
     if (assignedRes.error) {
       return { data: [], error: assignedRes.error.message };
     }
 
-    const assignedRows = (assignedRes.data ?? []) as OrderItemRow[];
+    const assignedRows = assignedRes.data;
     const currentOrderItemIds = new Set(
       assignedRows.filter((row) => row.order_id === currentOrderId).map((row) => row.inventory_item_id)
     );
@@ -193,18 +248,19 @@ export async function loadOrderInventory(currentOrderId?: string, game?: string 
       assignedRows.filter((row) => row.order_id !== currentOrderId).map((row) => row.inventory_item_id)
     );
 
-    const inventoryRes = await supabase
+    const inventoryRes = await fetchPagedRows<InventoryQueryRow>((from, to) => supabase
       .from("inventory_items")
       .select(INVENTORY_SELECT)
       .eq("game_id", gameId)
       .order("created_at", { ascending: false })
-      .order("id", { ascending: false });
+      .order("id", { ascending: false })
+      .range(from, to));
 
     if (inventoryRes.error) {
       return { data: [], error: inventoryRes.error.message };
     }
 
-    const rows = ((inventoryRes.data ?? []) as InventoryQueryRow[]).filter((row) => {
+    const rows = inventoryRes.data.filter((row) => {
       if (blockedItemIds.has(row.id)) return false;
       if (currentOrderItemIds.has(row.id)) return true;
       return row.status !== "sold";
@@ -221,21 +277,25 @@ export async function loadOrderSummaries(game?: string | null): Promise<LoadResu
   try {
     const supabase = createServiceClient();
     const gameId = await resolveDefaultGameId(supabase, game);
-    const ordersRes = await supabase
+    const ordersRes = await fetchPagedRows<OrderRow>((from, to) => supabase
       .from("customer_orders")
       .select(ORDER_SELECT)
       .eq("game_id", gameId)
-      .order("created_at", { ascending: false });
-    let orderRows = ordersRes.data as OrderRow[] | null;
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(from, to));
+    let orderRows = ordersRes.data;
     let orderError = ordersRes.error;
 
     if (ordersRes.error) {
-      const legacyOrdersRes = await supabase
+      const legacyOrdersRes = await fetchPagedRows<OrderRow>((from, to) => supabase
         .from("customer_orders")
         .select(LEGACY_ORDER_SELECT)
         .eq("game_id", gameId)
-        .order("created_at", { ascending: false });
-      orderRows = legacyOrdersRes.data as OrderRow[] | null;
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, to));
+      orderRows = legacyOrdersRes.data;
       orderError = legacyOrdersRes.error;
     }
 
@@ -243,51 +303,68 @@ export async function loadOrderSummaries(game?: string | null): Promise<LoadResu
       return { data: [], error: orderError.message };
     }
 
-    const orders = orderRows ?? [];
+    const orders = orderRows;
     if (orders.length === 0) {
       return { data: [], error: null };
     }
 
     const orderIds = orders.map((order) => order.id);
-    const linksRes = await supabase
-      .from("customer_order_items")
-      .select("order_id, inventory_item_id")
-      .eq("game_id", gameId)
-      .in("order_id", orderIds);
+    const linksRes = await fetchRowsForIdChunks<OrderItemRow>(
+      orderIds,
+      (orderIdChunk, from, to) => supabase
+        .from("customer_order_items")
+        .select("order_id, inventory_item_id")
+        .eq("game_id", gameId)
+        .in("order_id", orderIdChunk)
+        .order("order_id")
+        .order("inventory_item_id")
+        .range(from, to)
+    );
 
     if (linksRes.error) {
       return { data: [], error: linksRes.error.message };
     }
 
-    const links = (linksRes.data ?? []) as OrderItemRow[];
+    const links = linksRes.data;
     const inventoryIds = Array.from(new Set(links.map((link) => link.inventory_item_id)));
     let inventoryItems: OrderInventoryItem[] = [];
 
     if (inventoryIds.length > 0) {
-      const inventoryRes = await supabase
-        .from("inventory_items")
-        .select(INVENTORY_SELECT)
-        .eq("game_id", gameId)
-        .in("id", inventoryIds);
+      const inventoryRes = await fetchRowsForIdChunks<InventoryQueryRow>(
+        inventoryIds,
+        (inventoryIdChunk, from, to) => supabase
+          .from("inventory_items")
+          .select(INVENTORY_SELECT)
+          .eq("game_id", gameId)
+          .in("id", inventoryIdChunk)
+          .order("id")
+          .range(from, to)
+      );
 
       if (inventoryRes.error) {
         return { data: [], error: inventoryRes.error.message };
       }
 
-      inventoryItems = await hydrateInventoryRows((inventoryRes.data ?? []) as InventoryQueryRow[], gameId);
+      inventoryItems = await hydrateInventoryRows(inventoryRes.data, gameId);
     }
 
     const inventoryMap = new Map(inventoryItems.map((item) => [item.id, item]));
     const itemsByOrder = new Map<string, OrderInventoryItem[]>();
+    const inventoryIdsByOrder = new Map<string, string[]>();
     links.forEach((link) => {
+      const inventoryIds = inventoryIdsByOrder.get(link.order_id) ?? [];
+      inventoryIds.push(link.inventory_item_id);
+      inventoryIdsByOrder.set(link.order_id, inventoryIds);
       const item = inventoryMap.get(link.inventory_item_id);
       if (!item) return;
-      itemsByOrder.set(link.order_id, [...(itemsByOrder.get(link.order_id) ?? []), item]);
+      const items = itemsByOrder.get(link.order_id) ?? [];
+      items.push(item);
+      itemsByOrder.set(link.order_id, items);
     });
 
     return {
       data: orders.map((order) => ({
-        ...toOrderFormValue(order, links.filter((link) => link.order_id === order.id).map((link) => link.inventory_item_id)),
+        ...toOrderFormValue(order, inventoryIdsByOrder.get(order.id) ?? []),
         created_at: order.created_at,
         updated_at: order.updated_at,
         items: itemsByOrder.get(order.id) ?? [],
@@ -327,11 +404,13 @@ export async function loadOrderForEdit(orderId: string, game?: string | null): P
       return { data: null, error: orderError.message };
     }
 
-    const linksRes = await supabase
+    const linksRes = await fetchPagedRows<Pick<OrderItemRow, "inventory_item_id">>((from, to) => supabase
       .from("customer_order_items")
       .select("inventory_item_id")
       .eq("order_id", orderId)
-      .eq("game_id", gameId);
+      .eq("game_id", gameId)
+      .order("inventory_item_id")
+      .range(from, to));
 
     if (linksRes.error) {
       return { data: null, error: linksRes.error.message };
@@ -340,7 +419,7 @@ export async function loadOrderForEdit(orderId: string, game?: string | null): P
     return {
       data: toOrderFormValue(
         orderRow as OrderRow,
-        ((linksRes.data ?? []) as Pick<OrderItemRow, "inventory_item_id">[]).map((row) => row.inventory_item_id)
+        linksRes.data.map((row) => row.inventory_item_id)
       ),
       error: null,
     };

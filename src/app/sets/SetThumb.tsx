@@ -71,10 +71,9 @@ export default function SetThumb({
             className={productImage ? "is-product-image" : undefined}
             width={sz.w}
             height={sz.h}
-            sizes={`${sz.w}px`}
             priority={priority}
-            fetchPriority={priority ? "high" : "low"}
-            loading={priority ? "eager" : "lazy"}
+            fetchPriority={priority ? "high" : undefined}
+            loading={priority ? "eager" : undefined}
           />
         ) : (
           <span className={sz.placeholderCls} aria-hidden>
@@ -88,7 +87,7 @@ export default function SetThumb({
           style={{ left: pos.x, top: pos.y }}
           aria-hidden
         >
-          <Image src={imgUrl} alt="" width={232} height={160} sizes="232px" loading="lazy" />
+          <Image src={imgUrl} alt="" width={232} height={160} loading="lazy" />
           <div className="sv2-thumb-preview-caption">
             <span className="sv2-thumb-preview-code">{code}</span>
           </div>

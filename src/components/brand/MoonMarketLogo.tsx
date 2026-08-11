@@ -9,7 +9,11 @@ type MoonMarketLogoProps = {
   variant?: "standard" | "compact";
 };
 
-/** Moon Market subtitle lockups for standard and compact placements. */
+/**
+ * Font-independent Moon Market subtitle lockups. The sibling subtitle SVGs
+ * contain live font text, so Next serves responsive AVIF/WebP variants from
+ * the approved raster masters instead of risking a fallback-font wordmark.
+ */
 export default function MoonMarketLogo({
   className,
   width,
@@ -26,8 +30,8 @@ export default function MoonMarketLogo({
         isCompact
           ? "/brand/moon-market-lockup-small-1200.png"
           : tone === "dark"
-          ? "/brand/moon-market-lockup-subtitle-dark-1200.png"
-          : "/brand/moon-market-lockup-subtitle-1600.png"
+            ? "/brand/moon-market-lockup-subtitle-dark-1200.png"
+            : "/brand/moon-market-lockup-subtitle-1600.png"
       }
       alt=""
       aria-hidden="true"
@@ -35,7 +39,6 @@ export default function MoonMarketLogo({
       width={width ?? 180}
       height={height ?? (isCompact ? 44 : 46)}
       priority={priority}
-      unoptimized
     />
   );
 }

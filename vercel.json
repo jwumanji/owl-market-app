@@ -2,19 +2,7 @@
   "crons": [
     {
       "path": "/api/sync/justtcg?game=one_piece&cursor=1&maxSets=1",
-      "schedule": "0 0 * * *"
-    },
-    {
-      "path": "/api/sync/justtcg?game=one_piece&cursor=1&maxSets=1",
-      "schedule": "0 6 * * *"
-    },
-    {
-      "path": "/api/sync/justtcg?game=one_piece&cursor=1&maxSets=1",
-      "schedule": "0 12 * * *"
-    },
-    {
-      "path": "/api/sync/justtcg?game=one_piece&cursor=1&maxSets=1",
-      "schedule": "0 18 * * *"
+      "schedule": "0 * * * *"
     },
     {
       "path": "/api/sync/sealed-prices?game=one_piece",
@@ -30,7 +18,7 @@
     },
     {
       "path": "/api/sync/justtcg?game=lorcana",
-      "schedule": "45 * * * *"
+      "schedule": "45 */6 * * *"
     },
     {
       "path": "/api/sync/justtcg-history?game=one_piece&maxSets=1&historyDuration=1y",

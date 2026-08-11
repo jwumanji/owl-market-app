@@ -1,3 +1,4 @@
+import Image from "next/image";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 
@@ -83,8 +84,14 @@ export default async function ArticlePage(
 
         <div className="news-article-hero">
           {data.article.hero_image_url && (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={data.article.hero_image_url} alt={data.article.hero_alt ?? ""} />
+            <Image
+              src={data.article.hero_image_url}
+              alt={data.article.hero_alt ?? ""}
+              fill
+              sizes="(max-width: 976px) calc(100vw - 56px), 920px"
+              priority
+              fetchPriority="high"
+            />
           )}
         </div>
 

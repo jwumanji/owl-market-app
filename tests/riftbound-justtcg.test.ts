@@ -210,3 +210,21 @@ test("Riftbound publication recovery is gated by live catalog and exact pricing"
   assert.match(sql, /justtcg_ingestion_status' <> 'live_exact_matches'/);
   assert.match(sql, /is_public = true/);
 });
+
+test("Riftbound sync locks and honors provider backoff before discovery", () => {
+  const route = fs.readFileSync(
+    path.join(process.cwd(), "src/app/api/sync/justtcg/riftbound-sync.ts"),
+    "utf8"
+  );
+  const acquire = route.indexOf("const acquired = await acquireProviderSyncState");
+  const discovery = route.indexOf(
+    "await retryJustTcgOperation(() => fetchSets(RIFTBOUND_JUSTTCG_GAME_SLUG))"
+  );
+
+  assert.ok(acquire >= 0 && acquire < discovery);
+  assert.match(route, /providerRetryDelaySeconds\(cursor\)/);
+  assert.match(route, /status: 202, headers: \{ "retry-after": String\(retryAfterSeconds\) \}/);
+  assert.match(route, /state: failedState/);
+  assert.match(route, /nextCursor: releaseError \? null : lockOwner \? nextState : null/);
+  assert.match(route, /\{ status: releaseError \? 500 : 200 \}/);
+});

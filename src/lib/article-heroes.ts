@@ -1,8 +1,11 @@
 import { Buffer } from "node:buffer";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import sharp from "sharp";
 
 export const ARTICLE_HERO_BUCKET = "article-heroes";
 export const MAX_ARTICLE_HERO_SIZE_BYTES = 8 * 1024 * 1024;
+export const ARTICLE_HERO_MAX_WIDTH = 1600;
+export const ARTICLE_HERO_CACHE_CONTROL = "31536000";
 
 const HERO_CONTENT_TYPES = new Set([
   "image/jpeg",
@@ -20,15 +23,20 @@ function safePathSegment(value: string) {
     .slice(0, 100);
 }
 
-function extensionFor(file: File) {
-  if (file.type === "image/png") return "png";
-  if (file.type === "image/webp") return "webp";
-  if (file.type === "image/avif") return "avif";
-  return "jpg";
-}
-
 export function isArticleHeroFile(value: FormDataEntryValue | null): value is File {
   return typeof File !== "undefined" && value instanceof File && value.size > 0;
+}
+
+export async function optimizeArticleHero(input: Buffer) {
+  return sharp(input, { animated: false })
+    .rotate()
+    .resize({
+      width: ARTICLE_HERO_MAX_WIDTH,
+      fit: "inside",
+      withoutEnlargement: true,
+    })
+    .webp({ quality: 82, effort: 4 })
+    .toBuffer();
 }
 
 export async function ensureArticleHeroBucket(supabase: SupabaseClient) {
@@ -60,11 +68,13 @@ export async function uploadArticleHero(
   }
 
   await ensureArticleHeroBucket(supabase);
-  const path = `${safePathSegment(gameSlug)}/${safePathSegment(articleSlug)}-${crypto.randomUUID()}.${extensionFor(file)}`;
+  const optimized = await optimizeArticleHero(Buffer.from(await file.arrayBuffer()));
+  const path = `${safePathSegment(gameSlug)}/${safePathSegment(articleSlug)}-${crypto.randomUUID()}.webp`;
   const { error } = await supabase.storage
     .from(ARTICLE_HERO_BUCKET)
-    .upload(path, Buffer.from(await file.arrayBuffer()), {
-      contentType: file.type,
+    .upload(path, optimized, {
+      cacheControl: ARTICLE_HERO_CACHE_CONTROL,
+      contentType: "image/webp",
       upsert: false,
     });
 

@@ -2,36 +2,88 @@
 //
 // Examples:
 //   node scripts/audit-public-performance.mjs --base-url=http://localhost:3003
+//   node scripts/audit-public-performance.mjs --base-url=http://localhost:3003 --games=one-piece,riftbound,lorcana
 //   node scripts/audit-public-performance.mjs --base-url=https://owl-market.vercel.app --repeat=3 --report=C:\tmp\owl-perf.md
 
 import fs from "node:fs";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 
 const DEFAULT_BASE_URL = process.env.OWL_PERF_BASE_URL ?? "http://localhost:3003";
 const BASE_URL = normalizeBaseUrl(readArg("--base-url") ?? DEFAULT_BASE_URL);
 const GAME_ROUTE = readArg("--game-route") ?? "one-piece";
-const GAME_QUERY = readArg("--game-query") ?? "one_piece";
+const GAME_QUERY_ARG = readArg("--game-query");
+const GAME_QUERY = GAME_QUERY_ARG ?? "one_piece";
+const GAMES_ARG = readArg("--games");
 const REPORT_PATH = readArg("--report");
 const REPEAT = parsePositiveInt(readArg("--repeat"), 1);
 const WARMUPS = parseNonNegativeInt(readArg("--warmups"), 0);
 const FAIL_SLOW_MS = parseNonNegativeInt(readArg("--fail-slow-ms"), 0);
 
-const PAGE_ENDPOINTS = [
-  ["home", "/"],
-  ["markets", `/games/${GAME_ROUTE}/markets`],
-  ["catalog", `/games/${GAME_ROUTE}/catalog`],
-  ["rarities", `/games/${GAME_ROUTE}/rarities`],
-  ["sets", `/games/${GAME_ROUTE}/sets`],
-  ["characters", `/games/${GAME_ROUTE}/characters`],
-];
+const GAME_PROFILES = {
+  "one-piece": {
+    query: "one_piece",
+    pages: ["markets", "catalog", "rarities", "sets", "characters", "terminal/sealed"],
+    characterApi: true,
+  },
+  riftbound: {
+    query: "riftbound",
+    pages: ["markets", "catalog", "rarities", "sets", "champions", "languages", "sales"],
+    characterApi: false,
+  },
+  lorcana: {
+    query: "lorcana",
+    pages: ["markets", "catalog", "rarities", "sets", "characters", "franchises", "promos"],
+    characterApi: true,
+  },
+};
 
-const API_ENDPOINTS = [
-  ["api markets", `/api/markets?game=${GAME_QUERY}&limit=20`],
-  ["api catalog", `/api/markets?game=${GAME_QUERY}&limit=20&sort=value`],
-  ["api rarities", `/api/rarities?game=${GAME_QUERY}`],
-  ["api sets", `/api/sets?game=${GAME_QUERY}`],
-  ["api characters", `/api/characters?game=${GAME_QUERY}`],
-];
+function selectedGameProfiles() {
+  if (!GAMES_ARG) {
+    const known = GAME_PROFILES[GAME_ROUTE];
+    return [{ route: GAME_ROUTE, ...(known ?? {
+      pages: ["markets", "catalog", "rarities", "sets", "characters"],
+      characterApi: true,
+    }), query: GAME_QUERY_ARG ?? known?.query ?? GAME_QUERY }];
+  }
+
+  return GAMES_ARG.split(",").map((value) => value.trim()).filter(Boolean).map((route) => {
+    const profile = GAME_PROFILES[route];
+    if (!profile) {
+      throw new Error(`Unknown game '${route}' in --games. Expected one-piece, riftbound, or lorcana.`);
+    }
+    return { route, ...profile };
+  });
+}
+
+function endpointsForGames(profiles) {
+  const pages = [["global", "home", "/"]];
+  const apis = [];
+
+  for (const profile of profiles) {
+    pages.push([profile.route, "overview", `/games/${profile.route}`]);
+    pages.push(...profile.pages.map((page) => [
+      profile.route,
+      page,
+      `/games/${profile.route}/${page}`,
+    ]));
+    apis.push(
+      [profile.route, "markets", `/api/markets?game=${profile.query}&limit=20`],
+      [profile.route, "markets value", `/api/markets?game=${profile.query}&limit=20&sort=value`],
+      [profile.route, "rarities", `/api/rarities?game=${profile.query}`],
+      [profile.route, "sets", `/api/sets?game=${profile.query}`],
+    );
+    if (profile.characterApi) {
+      apis.push([
+        profile.route,
+        "characters overview",
+        `/api/characters?game=${profile.query}&view=overview`,
+      ]);
+    }
+  }
+
+  return { pages, apis };
+}
 
 function readArg(name) {
   const prefix = `${name}=`;
@@ -171,18 +223,21 @@ function analyzeApi(result) {
 }
 
 async function main() {
+  const profiles = selectedGameProfiles();
+  const endpoints = endpointsForGames(profiles);
   const pageRows = [];
   const apiRows = [];
   const failures = [];
 
-  for (const [label, path] of PAGE_ENDPOINTS) {
+  for (const [game, label, path] of endpoints.pages) {
     const result = await measureEndpoint(path, "text/html,application/xhtml+xml");
     const analysis = analyzePage(result);
-    if (!result.ok) failures.push(`${label} returned ${result.status}`);
+    if (!result.ok) failures.push(`${game}/${label} returned ${result.status}`);
     if (FAIL_SLOW_MS > 0 && result.medianMs > FAIL_SLOW_MS) {
-      failures.push(`${label} median ${formatMs(result.medianMs)} exceeded ${FAIL_SLOW_MS}ms`);
+      failures.push(`${game}/${label} median ${formatMs(result.medianMs)} exceeded ${FAIL_SLOW_MS}ms`);
     }
     pageRows.push([
+      game,
       label,
       analysis.status,
       formatMs(result.medianMs),
@@ -198,14 +253,15 @@ async function main() {
     ]);
   }
 
-  for (const [label, path] of API_ENDPOINTS) {
+  for (const [game, label, path] of endpoints.apis) {
     const result = await measureEndpoint(path, "application/json");
     const analysis = analyzeApi(result);
-    if (!result.ok) failures.push(`${label} returned ${result.status}`);
+    if (!result.ok) failures.push(`${game}/${label} returned ${result.status}`);
     if (FAIL_SLOW_MS > 0 && result.medianMs > FAIL_SLOW_MS) {
-      failures.push(`${label} median ${formatMs(result.medianMs)} exceeded ${FAIL_SLOW_MS}ms`);
+      failures.push(`${game}/${label} median ${formatMs(result.medianMs)} exceeded ${FAIL_SLOW_MS}ms`);
     }
     apiRows.push([
+      game,
       label,
       analysis.status,
       formatMs(result.medianMs),
@@ -221,21 +277,20 @@ async function main() {
     "# Moon Market Public Performance Audit",
     "",
     `Base URL: ${BASE_URL}`,
-    `Game route: ${GAME_ROUTE}`,
-    `Game query: ${GAME_QUERY}`,
+    `Games: ${profiles.map((profile) => `${profile.route} (${profile.query})`).join(", ")}`,
     `Repeat: ${REPEAT}`,
     `Warmups: ${WARMUPS}`,
     "",
     "## Pages",
     "",
     mdTable(
-      ["Route", "Status", "Median", "Min", "Max", "HTML", "img", "card refs", "next image", "preloads", "high priority", "cache"],
+      ["Game", "Route", "Status", "Median", "Min", "Max", "HTML", "img", "card refs", "next image", "preloads", "high priority", "cache"],
       pageRows,
     ),
     "",
     "## APIs",
     "",
-    mdTable(["Route", "Status", "Median", "Min", "Max", "Body", "Records/keys", "cache"], apiRows),
+    mdTable(["Game", "Route", "Status", "Median", "Min", "Max", "Body", "Records/keys", "cache"], apiRows),
     "",
   ];
 
@@ -248,6 +303,7 @@ async function main() {
   console.log(output);
 
   if (REPORT_PATH) {
+    fs.mkdirSync(path.dirname(path.resolve(REPORT_PATH)), { recursive: true });
     fs.writeFileSync(REPORT_PATH, output);
     console.log(`Wrote ${REPORT_PATH}`);
   }

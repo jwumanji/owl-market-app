@@ -22,6 +22,16 @@ export interface EbaySoldListing {
   sold_date: string | null;
 }
 
+export class ScrapingdogEbayError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ScrapingdogEbayError";
+    this.status = status;
+  }
+}
+
 /** Coerce Scrapingdog's price field (number or "$1,234.56" string) to a number. */
 function coercePrice(value: unknown): number | null {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
@@ -88,8 +98,9 @@ export async function fetchSoldListings(query: string): Promise<EbaySoldListing[
 
   if (!response.ok) {
     const body = await response.text().catch(() => "");
-    throw new Error(
-      `Scrapingdog eBay ${response.status}: ${body.slice(0, 200) || response.statusText}`
+    throw new ScrapingdogEbayError(
+      `Scrapingdog eBay ${response.status}: ${body.slice(0, 200) || response.statusText}`,
+      response.status
     );
   }
 

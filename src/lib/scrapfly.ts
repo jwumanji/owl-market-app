@@ -27,6 +27,16 @@ interface ScrapflyResult {
   error?: unknown;
 }
 
+export class ScrapflyError extends Error {
+  readonly status: number | null;
+
+  constructor(message: string, status: number | null) {
+    super(message);
+    this.name = "ScrapflyError";
+    this.status = status;
+  }
+}
+
 /**
  * Fetch a URL through Scrapfly and return the response body (HTML).
  * Throws on a missing key or any Scrapfly/target failure so the caller can
@@ -37,7 +47,7 @@ export async function fetchViaScrapfly(
   opts: ScrapflyOptions = {}
 ): Promise<string> {
   const key = process.env.SCRAPFLY_API_KEY;
-  if (!key) throw new Error("SCRAPFLY_API_KEY is not set");
+  if (!key) throw new ScrapflyError("SCRAPFLY_API_KEY is not set", 401);
 
   const params = new URLSearchParams({ key, url });
   if (opts.asp) params.set("asp", "true");
@@ -60,7 +70,10 @@ export async function fetchViaScrapfly(
     const detail = result?.error
       ? JSON.stringify(result.error).slice(0, 200)
       : `HTTP ${res.status}`;
-    throw new Error(`Scrapfly failed for ${url}: ${detail}`);
+    throw new ScrapflyError(
+      `Scrapfly failed for ${url}: ${detail}`,
+      res.ok ? null : res.status
+    );
   }
   return result.content;
 }

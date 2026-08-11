@@ -170,6 +170,46 @@ export async function loadCardMatchAliases(supabase: SupabaseServiceClient, game
   return { aliases: (data ?? []) as CardMatchAliasRow[], warning: null };
 }
 
+/**
+ * Loads only plausible learned aliases for an interactive query. Bulk import
+ * matching still uses loadCardMatchAliases(), but a typeahead must not transfer
+ * every learned alias on each request.
+ */
+export async function searchCardMatchAliases(
+  supabase: SupabaseServiceClient,
+  input: CardMatchAliasInput,
+  gameId: string,
+  limit = 300
+) {
+  const normalizedName = normalizeCardAliasName(input.rawName);
+  const anchors = normalizedName
+    .split(/\s+/)
+    .filter((token) => token.length >= 2)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 3);
+
+  if (anchors.length === 0) {
+    return { aliases: [] as CardMatchAliasRow[], warning: null };
+  }
+
+  const boundedLimit = Math.min(500, Math.max(1, limit));
+  const { data, error } = await supabase
+    .from("card_match_aliases")
+    .select(
+      "id, game_id, raw_name, normalized_name, raw_card_number, normalized_card_number, raw_set_hint, normalized_set_hint, source_type, card_id, times_used, last_used_at"
+    )
+    .eq("game_id", gameId)
+    .or(anchors.map((token) => `normalized_name.ilike.%${token}%`).join(","))
+    .order("times_used", { ascending: false })
+    .limit(boundedLimit);
+
+  if (error) {
+    return { aliases: [] as CardMatchAliasRow[], warning: isMissingAliasTableError(error) ? null : error.message };
+  }
+
+  return { aliases: (data ?? []) as CardMatchAliasRow[], warning: null };
+}
+
 function aliasMatchScore(input: CardMatchAliasInput, alias: CardMatchAliasRow) {
   const key = aliasKey(input);
   if (key.normalizedName.length < 2) return 0;

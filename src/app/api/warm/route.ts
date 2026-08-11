@@ -1,4 +1,9 @@
 import { NextResponse } from "next/server";
+import {
+  CARD_HERO_QUALITY,
+  CARD_HERO_WARM_WIDTHS,
+  normalizeCardHeroWarmWidth,
+} from "@/lib/card-hero-image";
 import { DEFAULT_PUBLIC_GAME_ROUTE_SLUG } from "@/lib/game-scope";
 import { ONE_PIECE_DB_SLUG } from "@/lib/games/one-piece";
 import { createServiceClient } from "@/lib/supabase-server";
@@ -6,7 +11,7 @@ import { createServiceClient } from "@/lib/supabase-server";
 export const maxDuration = 300;
 
 // ---------------------------------------------------------------------------
-// GET /api/warm?pages=150&imageCards=50&offset=0&widths=384,640,828,1080
+// GET /api/warm?pages=150&imageCards=50&offset=0&widths=256,384,576,640,750
 //
 // Cache-warmer for the cold card-detail path. Re-renders card pages (ISR
 // cache) and requests the hero image transforms real devices ask for, so a
@@ -16,15 +21,15 @@ export const maxDuration = 300;
 // Cron usage (vercel.json):
 //   - post-sync:  ?pages=150&imageCards=50            (fresh prices, 4x/day)
 //   - daily sweep: ?pages=0&imageCards=550&offset=K&widths=828
+//     (the legacy 828 query value normalizes to the current 640px rung)
 //     chunked across the whole priced catalog so every hero's mobile-critical
 //     transform stays inside the 31-day image cache window.
 // ---------------------------------------------------------------------------
 
-// Hero rungs actual devices request at the 300px display size (1x → 384,
-// 2x → 640, moto-g 2.625x → 828, iPhone 3x → 1080), matching quality=60.
-const DEFAULT_WIDTHS = [384, 640, 828, 1080];
-const ALLOWED_WIDTHS = new Set([384, 576, 640, 750, 828, 1080]);
-const HERO_QUALITY = 60;
+// Width and quality live in one shared contract with CardDetailClient. Legacy
+// 828/1080 query values are normalized there so existing cron URLs warm the
+// current 230px hero rungs instead of creating unused cache entries.
+const DEFAULT_WIDTHS = [...CARD_HERO_WARM_WIDTHS];
 const CONCURRENCY = 8;
 // Stop launching new work near the function deadline so the run returns a
 // partial report instead of being killed mid-flight.
@@ -91,10 +96,12 @@ export async function GET(request: Request) {
   const offset = intParam(searchParams, "offset", 0, 20000);
   const pageCount = intParam(searchParams, "pages", 150, 1000);
   const imageCardCount = intParam(searchParams, "imageCards", 50, 1000);
-  const widths = (searchParams.get("widths") ?? DEFAULT_WIDTHS.join(","))
-    .split(",")
-    .map((w) => parseInt(w, 10))
-    .filter((w) => ALLOWED_WIDTHS.has(w));
+  const widths = Array.from(new Set(
+    (searchParams.get("widths") ?? DEFAULT_WIDTHS.join(","))
+      .split(",")
+      .map((width) => normalizeCardHeroWarmWidth(parseInt(width, 10)))
+      .filter((width): width is number => width != null)
+  ));
   const startedAt = Date.now();
   const deadlineAt = startedAt + SOFT_DEADLINE_MS;
 
@@ -153,7 +160,7 @@ export async function GET(request: Request) {
       if (!card.image_url?.includes("/storage/v1/object/public/card-images/")) return [];
       return widths.map((width) => async () => {
         const res = await fetch(
-          `${origin}/_next/image?url=${encodeURIComponent(card.image_url as string)}&w=${width}&q=${HERO_QUALITY}`,
+          `${origin}/_next/image?url=${encodeURIComponent(card.image_url as string)}&w=${width}&q=${CARD_HERO_QUALITY}`,
           {
             cache: "no-store",
             headers: {

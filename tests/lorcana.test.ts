@@ -336,7 +336,7 @@ test("Lorcana stays wired into the homepage and canonical production schedule", 
   assert.ok(job);
   assert.equal(job.game, "lorcana");
   assert.equal(job.path, "/api/sync/justtcg?game=lorcana");
-  assert.deepEqual(job.schedules, ["45 * * * *"]);
+  assert.deepEqual(job.schedules, ["45 */6 * * *"]);
   assert.equal(
     vercel.crons.some((cron) => cron.path === job.path && cron.schedule === job.schedules[0]),
     true
@@ -370,7 +370,9 @@ test("Lorcana franchises and promos resolve to filtered catalog views", () => {
   );
 
   assert.match(franchisePage, /\?franchise=/);
-  assert.match(promoPage, /\?variant=PROMO/);
+  assert.match(promoPage, /GameCatalogPage/);
+  assert.match(promoPage, /variant:\s*"PROMO"/);
+  assert.doesNotMatch(promoPage, /redirect\(/);
   assert.match(catalogPage, /\.eq\("attribute", selectedFranchise\)/);
 });
 

@@ -1,3 +1,4 @@
+import Image from "next/image";
 import Link from "next/link";
 
 import { formatArticleDate, type ArticleSummary } from "@/lib/articles";
@@ -16,10 +17,11 @@ export default function ArticleCard({
     <Link href={href} className="article-card" prefetch={false}>
       <div className={`article-card-hero article-card-accent-${(accentIndex % 4) + 1}`}>
         {article.hero_image_url ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
+          <Image
             src={article.hero_image_url}
             alt={article.hero_alt ?? ""}
+            fill
+            sizes="(max-width: 560px) calc(100vw - 36px), (max-width: 860px) calc((100vw - 76px) / 2), 400px"
             loading="lazy"
           />
         ) : (

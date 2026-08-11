@@ -1,6 +1,5 @@
 import Link from "next/link";
 
-import { loadCachedCharacterIndex } from "@/app/characters/characters-index-data";
 import { loadRarities } from "@/app/rarities/load-rarities";
 import { RARITY_INDEX_SLUGS } from "@/app/rarities/rarities-data";
 import { getSetImageUrl } from "@/app/sets/set-images";
@@ -8,7 +7,6 @@ import MarketDashboard, { MarketNewsSection } from "@/components/market/MarketDa
 import { loadPublishedArticles } from "@/lib/articles";
 import { gamePath } from "@/lib/game-routes";
 import { RIFTBOUND_DB_SLUG } from "@/lib/games/registry";
-import { characterIndexMarketRanking } from "@/lib/market-characters";
 import { marketRarityRanking } from "@/lib/market-rarities";
 import { riftboundChampionSpotlights } from "@/lib/market-riftbound-dashboard";
 import { attachCasePrices, currentCardMarketPrice, rankBoosterBoxesByPrice, rankSetsByTotalValue, tcgPlayerProductImageUrl } from "@/lib/market-sealed";
@@ -18,6 +16,10 @@ import {
   resolveGameScope,
 } from "@/lib/game-scope";
 import { cachedPublicData, PRICE_DATA_TTL_SECONDS, publicDataCacheKey } from "@/lib/public-data-cache";
+import {
+  loadPublicCharacterMarketSummaryRows,
+  type PublicCharacterMarketSummaryRow,
+} from "@/lib/public-page-summaries";
 import { createCachedServiceClient } from "@/lib/supabase-server";
 import { firstRelation, flattenPriceStatsCardRow } from "@/lib/supabase-relations";
 import type {
@@ -143,6 +145,41 @@ function mapDashboardCards(data: unknown) {
     .map(flattenPriceStatsCardRow)
     .filter((row): row is Record<string, unknown> => row != null)
     .map(toDashboardCard);
+}
+
+function marketSummaryNumber(value: number | string | null) {
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function nullableMarketSummaryNumber(value: number | string | null) {
+  if (value == null) return null;
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function mapCharacterMarketSummaries(rows: PublicCharacterMarketSummaryRow[]): CharacterRankItem[] {
+  return rows.map((row) => {
+    const card = row.representative_card && typeof row.representative_card === "object" && !Array.isArray(row.representative_card)
+      ? row.representative_card as Record<string, unknown>
+      : null;
+    const preview = typeof card?.imageUrlPreview === "string" ? card.imageUrlPreview : null;
+    const small = typeof card?.imageUrlSmall === "string" ? card.imageUrlSmall : null;
+    const image = typeof card?.imageUrl === "string" ? card.imageUrl : null;
+
+    return {
+      name: row.name,
+      slug: row.slug,
+      index_value: +marketSummaryNumber(row.index_value).toFixed(2),
+      image_url: preview ?? image ?? small,
+      image_url_small: small,
+      image_url_preview: preview,
+      changes: {
+        "7D": nullableMarketSummaryNumber(row.chg_7d),
+        "30D": nullableMarketSummaryNumber(row.chg_30d),
+      },
+    };
+  });
 }
 
 function buildRiftboundSetValueRankings(input: SetValueInput): SealedRankItem[] {
@@ -383,7 +420,9 @@ async function renderMarketsPageContent({
         .limit(5)
     ),
     loadRarities({ game: game.routeSlug }),
-    loadCachedCharacterIndex(game.id),
+    game.slug === RIFTBOUND_DB_SLUG
+      ? Promise.resolve([] as PublicCharacterMarketSummaryRow[])
+      : loadPublicCharacterMarketSummaryRows(supabase, game.id, 5),
     cachedMarketData(publicDataCacheKey("markets-quickdash-v4", game.id, "sealed"), async () =>
       await supabase
         .from("sealed_products")
@@ -591,7 +630,7 @@ async function renderMarketsPageContent({
 
   const allCharacters: CharacterRankItem[] = game.slug === RIFTBOUND_DB_SLUG
     ? riftboundChampionSpotlights(topValueCards, 5)
-    : characterIndexMarketRanking(characterIndex, 5);
+    : mapCharacterMarketSummaries(characterIndex ?? []);
 
   const rawSealed: SealedRankItem[] = ((sealedRes.data ?? []) as unknown as Array<Record<string, unknown>>)
     .map((row) => {

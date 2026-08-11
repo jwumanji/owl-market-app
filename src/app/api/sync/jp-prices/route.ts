@@ -1,7 +1,13 @@
 import { NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase-server";
 import { resolveOnePieceSyncGame } from "@/lib/games/one-piece/sync-scope";
-import { fetchViaScrapfly } from "@/lib/scrapfly";
+import {
+  fetchYuyuteiHtml,
+  YuyuteiFetchError,
+  type YuyuteiFetchResult,
+  type YuyuteiTransport,
+  type YuyuteiTransportFailure,
+} from "@/lib/yuyutei-fetch";
 import {
   yuyuteiSetUrl,
   parseYuyuteiListing,
@@ -16,9 +22,19 @@ import {
   writeProviderSyncState,
   type ProviderSyncScope,
 } from "@/lib/provider-sync-state";
+import {
+  classifyProviderFailure,
+  clearProviderFailure,
+  providerFailureHttpStatus,
+  providerRetryDelaySeconds,
+  recordProviderFailure,
+  type ProviderFailure,
+  type ProviderFailureState,
+} from "@/lib/provider-failure";
 
-// Vercel Hobby: 10s default, this raises it to 60s
-export const maxDuration = 60;
+// Discovery plus two listing pages can exceed one minute during a provider
+// slowdown. The cursor is persisted before this invocation returns.
+export const maxDuration = 300;
 
 // Any set page carries the full vers[] set list, so we bootstrap discovery from
 // one stable page and derive the whole set list from it (no hardcoded array).
@@ -65,7 +81,7 @@ function jpPriceSyncScope(gameId: string): ProviderSyncScope {
   };
 }
 
-interface CursorState {
+interface CursorState extends ProviderFailureState {
   nextOffset?: number;
   totalSets?: number;
   completedCycles?: number;
@@ -174,6 +190,7 @@ function buildJpCard(row: YuyuteiRow, gameId: string, cardImageId: string, setId
 
 interface SetStat {
   code: string;
+  transport?: YuyuteiTransport;
   parsed: number;
   matchedEn: number;
   jpCreated: number;
@@ -181,6 +198,7 @@ interface SetStat {
   unmatched: number;
   upserted: number;
   error?: string;
+  failureKind?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -207,10 +225,6 @@ async function syncJpPrices(request: Request) {
     searchParams.get("secret") === cronSecret;
   if (!isAuthorized) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  if (!process.env.SCRAPFLY_API_KEY) {
-    return NextResponse.json({ error: "SCRAPFLY_API_KEY is not set" }, { status: 500 });
-  }
-
   const supabase = createServiceClient();
   const gameResult = await resolveOnePieceSyncGame(supabase, request);
   if (gameResult.error) {
@@ -218,29 +232,86 @@ async function syncJpPrices(request: Request) {
   }
   const { game } = gameResult;
 
-  // --- Auto-discovery: derive the full set list from Yuyu-tei this run. ---
-  let discoveryHtml: string;
-  try {
-    discoveryHtml = await fetchViaScrapfly(DISCOVERY_URL, { asp: true, country: "jp" });
-  } catch (err) {
-    return NextResponse.json({ error: `discovery fetch: ${err instanceof Error ? err.message : String(err)}` }, { status: 502 });
+  const limit = clampInt(searchParams.get("limit"), DEFAULT_SET_LIMIT, 1, MAX_SET_LIMIT);
+  const cursorMode = searchParams.get("cursor") === "1";
+  const reset = searchParams.get("reset") === "1";
+  let cursorState: CursorState = {};
+  if (cursorMode) {
+    const cursor = await readCursor(supabase, game.id);
+    if (cursor.error) return NextResponse.json({ error: cursor.error }, { status: 500 });
+    cursorState = cursor.state;
+    const retryAfterSeconds = reset ? 0 : providerRetryDelaySeconds(cursorState);
+    if (retryAfterSeconds > 0) {
+      return NextResponse.json(
+        {
+          provider: "yuyutei",
+          game: game.slug,
+          mode: "cursor",
+          status: "deferred",
+          reason: "provider_backoff",
+          failureKind: cursorState.lastFailureKind ?? "unknown",
+          providerBlocked: cursorState.providerBlocked === true,
+          retryNotBefore: cursorState.retryNotBefore,
+          nextOffset: cursorState.nextOffset ?? 0,
+        },
+        { status: 202, headers: { "retry-after": String(retryAfterSeconds) } }
+      );
+    }
   }
+
+  // --- Auto-discovery: derive the full set list from Yuyu-tei this run. ---
+  let discoveryFetch: YuyuteiFetchResult;
+  try {
+    discoveryFetch = await fetchYuyuteiHtml(
+      DISCOVERY_URL,
+      (html) => parseYuyuteiSetList(html).length > 0
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const failure = classifyProviderFailure(err);
+    const providerDiagnostics = err instanceof YuyuteiFetchError ? err.failures : [];
+    let retryNotBefore: string | null = null;
+    let cursorWriteError: string | null = null;
+    if (cursorMode) {
+      const failedState = recordProviderFailure(cursorState, failure);
+      retryNotBefore = failedState.retryNotBefore;
+      cursorWriteError = await writeCursor(supabase, game.id, {
+        ...failedState,
+        lastRunAt: new Date().toISOString(),
+        lastProcessed: 0,
+        lastError: message,
+      });
+    }
+    console.error("[cron:jp-prices] discovery failed", {
+      failureKind: failure.kind,
+      providerBlocked: failure.providerBlocked,
+      providerStatuses: providerDiagnostics.map((item) => item.status),
+    });
+    return NextResponse.json(
+      {
+        provider: "yuyutei",
+        game: game.slug,
+        mode: cursorMode ? "cursor" : "manual",
+        status: failure.providerBlocked ? "blocked" : "provider_error",
+        error: `discovery fetch: ${message}`,
+        failureKind: failure.kind,
+        providerBlocked: failure.providerBlocked,
+        providerDiagnostics,
+        retryNotBefore,
+        cursorWriteError,
+      },
+      { status: providerFailureHttpStatus(failure) }
+    );
+  }
+  const discoveryHtml = discoveryFetch.html;
   const discovered = parseYuyuteiSetList(discoveryHtml);
   const totalSets = discovered.length;
   if (totalSets === 0) {
     return NextResponse.json({ error: "Set discovery returned no codes (Yuyu-tei markup may have changed)." }, { status: 502 });
   }
 
-  const limit = clampInt(searchParams.get("limit"), DEFAULT_SET_LIMIT, 1, MAX_SET_LIMIT);
-  const cursorMode = searchParams.get("cursor") === "1";
-  const reset = searchParams.get("reset") === "1";
-
   let startOffset: number;
-  let cursorState: CursorState = {};
   if (cursorMode) {
-    const cursor = await readCursor(supabase, game.id);
-    if (cursor.error) return NextResponse.json({ error: cursor.error }, { status: 500 });
-    cursorState = cursor.state;
     startOffset = reset ? 0 : normalizeIndex(cursorState.nextOffset ?? 0, totalSets);
   } else {
     startOffset = normalizeIndex(clampInt(searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER), totalSets);
@@ -257,9 +328,17 @@ async function syncJpPrices(request: Request) {
   }
 
   const snapshotDate = todayUtc();
-  const htmlCache: Record<string, string> = { [DISCOVERY_URL]: discoveryHtml };
+  const htmlCache: Record<string, YuyuteiFetchResult> = {
+    [DISCOVERY_URL]: discoveryFetch,
+  };
+  const transportCounts: Record<YuyuteiTransport, number> = {
+    direct: discoveryFetch.transport === "direct" ? 1 : 0,
+    scrapfly: discoveryFetch.transport === "scrapfly" ? 1 : 0,
+  };
   const errors: string[] = [];
   const perSet: SetStat[] = [];
+  let providerFailure: ProviderFailure | null = null;
+  let providerDiagnostics: YuyuteiTransportFailure[] = [];
   let regionMissing = false;
   let missingTable = false;
 
@@ -270,7 +349,17 @@ async function syncJpPrices(request: Request) {
 
     try {
       const url = yuyuteiSetUrl(code);
-      const html = htmlCache[url] ?? (await fetchViaScrapfly(url, { asp: true, country: "jp" }));
+      let fetched = htmlCache[url];
+      if (!fetched) {
+        fetched = await fetchYuyuteiHtml(
+          url,
+          (html) => parseYuyuteiListing(html).length > 0
+        );
+        htmlCache[url] = fetched;
+        transportCounts[fetched.transport] += 1;
+      }
+      stat.transport = fetched.transport;
+      const html = fetched.html;
       const rows = parseYuyuteiListing(html);
       stat.parsed = rows.length;
 
@@ -309,6 +398,7 @@ async function syncJpPrices(request: Request) {
           if (isRegionColumnMissing(error)) {
             regionMissing = true;
             stat.error = "region column missing — apply schema-migration-v45";
+            errors.push(`${code}: ${stat.error}`);
           } else {
             stat.error = `jp card upsert: ${error.message}`;
             errors.push(`${code}: ${stat.error}`);
@@ -359,6 +449,7 @@ async function syncJpPrices(request: Request) {
           if (isMissingTableError(upErr)) {
             missingTable = true;
             stat.error = "jp_prices table missing — run schema-migration-v44";
+            errors.push(`${code}: ${stat.error}`);
           } else {
             stat.error = (stat.error ? stat.error + "; " : "") + upErr.message;
             errors.push(`${code}: ${upErr.message}`);
@@ -369,29 +460,44 @@ async function syncJpPrices(request: Request) {
       }
     } catch (err) {
       stat.error = err instanceof Error ? err.message : String(err);
+      if (err instanceof YuyuteiFetchError) {
+        providerFailure = classifyProviderFailure(err);
+        providerDiagnostics = err.failures;
+        stat.failureKind = providerFailure.kind;
+      }
       errors.push(`${code}: ${stat.error}`);
     }
     perSet.push(stat);
+    // A cursor must never run later sets after an earlier set failed. Retrying
+    // starts exactly at this set, and all prior writes use idempotent upserts.
+    if (stat.error) break;
   }
 
   // Advance & persist the cursor (cursor mode only); wrap to 0 at the end.
   let nextOffset: number | null;
   let wrapped = false;
   let completedCycles = cursorState.completedCycles ?? 0;
-  const processed = setsToProcess.length;
+  let nextCursorState: CursorState = cursorState;
+  const firstFailedSet = perSet.findIndex((set) => Boolean(set.error));
+  const processed = firstFailedSet === -1 ? perSet.length : firstFailedSet;
   if (cursorMode) {
     const advanced = startOffset + processed;
-    wrapped = processed === 0 || advanced >= totalSets;
+    wrapped = processed > 0 && advanced >= totalSets;
     nextOffset = wrapped ? 0 : advanced;
     if (wrapped) completedCycles += 1;
-    const writeErr = await writeCursor(supabase, game.id, {
+    const baseNextState: CursorState = {
+      ...cursorState,
       nextOffset,
       totalSets,
       completedCycles,
       lastRunAt: new Date().toISOString(),
       lastProcessed: processed,
       lastError: errors[0] ?? null,
-    });
+    };
+    nextCursorState = providerFailure
+      ? recordProviderFailure(baseNextState, providerFailure)
+      : clearProviderFailure(baseNextState);
+    const writeErr = await writeCursor(supabase, game.id, nextCursorState);
     if (writeErr) errors.push(`cursor write: ${writeErr}`);
   } else {
     nextOffset = startOffset + processed < totalSets ? startOffset + processed : null;
@@ -409,8 +515,8 @@ async function syncJpPrices(request: Request) {
     { parsed: 0, matchedEn: 0, jpCreated: 0, jpPendingV45: 0, unmatched: 0, upserted: 0 }
   );
 
-  return NextResponse.json({
-    provider: "scrapfly-yuyutei",
+  const payload = {
+    provider: "yuyutei",
     game: game.slug,
     mode: cursorMode ? "cursor" : "manual",
     snapshotDate,
@@ -418,11 +524,25 @@ async function syncJpPrices(request: Request) {
     catalogCards: matcher.size,
     startOffset,
     limit,
-    setsProcessed: setsToProcess,
+    status: providerFailure
+      ? providerFailure.providerBlocked
+        ? "blocked"
+        : "provider_error"
+      : errors.length > 0
+        ? "partial"
+        : "completed",
+    setsPlanned: setsToProcess,
+    setsProcessed: perSet.map((set) => set.code),
+    setsAdvanced: processed,
+    transports: transportCounts,
     ...totals,
     nextOffset,
     wrapped,
     completedCycles,
+    failureKind: providerFailure?.kind ?? (errors.length > 0 ? "storage_or_data" : null),
+    providerBlocked: providerFailure?.providerBlocked ?? false,
+    providerDiagnostics,
+    retryNotBefore: cursorMode ? nextCursorState.retryNotBefore ?? null : null,
     regionColumnMissing: regionMissing,
     missingTable,
     migrationHint: regionMissing
@@ -433,6 +553,25 @@ async function syncJpPrices(request: Request) {
     errors: errors.length,
     errorSample: errors.slice(0, 8),
     perSet,
+  };
+
+  if (errors.length > 0) {
+    console.error("[cron:jp-prices] run completed with errors", {
+      game: game.slug,
+      startOffset,
+      setsAttempted: setsToProcess.length,
+      setsAdvanced: processed,
+      errors: errors.length,
+      firstError: errors[0],
+    });
+  }
+
+  return NextResponse.json(payload, {
+    status: providerFailure
+      ? providerFailureHttpStatus(providerFailure)
+      : errors.length > 0
+        ? 500
+        : 200,
   });
 }
 

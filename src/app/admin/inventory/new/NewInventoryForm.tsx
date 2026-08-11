@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { DEFAULT_PUBLIC_GAME_DB_SLUG } from "@/lib/game-scope";
 import { GRADED_RATINGS, type CatalogMatchStatus, type GradedRating, type InventoryStatus, type InventoryType } from "@/lib/inventory-options";
@@ -40,6 +40,8 @@ const PURCHASED_FROM_OPTIONS: { value: PurchasedFrom; label: string }[] = [
   { value: "direct_person", label: "Direct Person" },
   { value: "event", label: "Event" },
 ];
+
+const CARD_SEARCH_DEBOUNCE_MS = 300;
 
 function setCode(card: CardSearchResult) {
   const set = Array.isArray(card.sets) ? card.sets[0] : card.sets;
@@ -125,6 +127,17 @@ export default function NewInventoryForm({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const searchTimerRef = useRef<number | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+      }
+      searchAbortRef.current?.abort();
+    };
+  }, []);
 
   const canSubmit = useMemo(
     () => (selectedCard || ((manualMode || notInCatalog) && manualName.trim())) && quantity >= 1 && !saving,
@@ -132,29 +145,62 @@ export default function NewInventoryForm({
   );
   const showCustomPhotoUpload = condition === "graded" || ((manualMode || notInCatalog) && !selectedCard);
 
-  async function searchCards(value: string) {
+  function searchCards(value: string) {
     setQuery(value);
     setSelectedCard(null);
     if (!notInCatalog) {
       setManualMode(false);
     }
 
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+
     if (value.trim().length < 2) {
       setResults([]);
+      setLoading(false);
+      setError(null);
       return;
     }
 
     setLoading(true);
-    const params = new URLSearchParams({ q: value, game: gameSlug });
-    const res = await fetch(`/api/admin/cards/search?${params}`);
-    setLoading(false);
+    setError(null);
+    const requestedQuery = value.trim();
+    searchTimerRef.current = window.setTimeout(async () => {
+      searchTimerRef.current = null;
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
 
-    if (!res.ok) {
-      setError("Could not search cards.");
-      return;
-    }
+      try {
+        const params = new URLSearchParams({ q: requestedQuery, game: gameSlug });
+        const res = await fetch(`/api/admin/cards/search?${params}`, {
+          signal: controller.signal,
+        });
+        if (searchAbortRef.current !== controller) return;
 
-    setResults(await res.json());
+        if (!res.ok) {
+          setResults([]);
+          setError("Could not search cards.");
+          return;
+        }
+
+        setResults(await res.json());
+      } catch (searchError) {
+        if (searchError instanceof DOMException && searchError.name === "AbortError") return;
+        if (searchAbortRef.current === controller) {
+          setResults([]);
+          setError("Could not search cards.");
+        }
+      } finally {
+        if (searchAbortRef.current === controller) {
+          searchAbortRef.current = null;
+          setLoading(false);
+        }
+      }
+    }, CARD_SEARCH_DEBOUNCE_MS);
   }
 
   async function submit() {
