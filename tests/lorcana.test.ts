@@ -364,16 +364,17 @@ test("Lorcana franchises and promos resolve to filtered catalog views", () => {
     path.join(process.cwd(), "src/app/games/[game]/promos/page.tsx"),
     "utf8"
   );
-  const catalogPage = fs.readFileSync(
-    path.join(process.cwd(), "src/app/games/[game]/catalog/page.tsx"),
+  const catalogLoader = fs.readFileSync(
+    path.join(process.cwd(), "src/lib/public-catalog.ts"),
     "utf8"
   );
 
   assert.match(franchisePage, /\?franchise=/);
-  assert.match(promoPage, /GameCatalogPage/);
+  assert.match(promoPage, /CatalogPageShell/);
   assert.match(promoPage, /variant:\s*"PROMO"/);
+  assert.match(promoPage, /lockedFilters=\{\{ variant: "PROMO" \}\}/);
   assert.doesNotMatch(promoPage, /redirect\(/);
-  assert.match(catalogPage, /\.eq\("attribute", selectedFranchise\)/);
+  assert.match(catalogLoader, /p_franchise: request\.franchise \?\? null/);
 });
 
 test("shared market empty states do not leak another game's name", () => {
