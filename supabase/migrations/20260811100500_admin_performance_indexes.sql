@@ -38,4 +38,8 @@ create unique index concurrently if not exists idx_card_match_aliases_game_uniqu
     normalized_set_hint
   );
 
-drop index concurrently if exists public.idx_card_match_aliases_unique_source;
+-- Supabase CLI executes DROP INDEX in its transactional tail even when the
+-- statement says CONCURRENTLY. The replacement unique index is already valid
+-- before this point, and this legacy alias index is tiny, so use a normal drop
+-- to keep the migration resumable and atomically record its history row.
+drop index if exists public.idx_card_match_aliases_unique_source;
