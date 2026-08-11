@@ -10,9 +10,10 @@ function source(relativePath: string) {
 test("catalog landing pages are ISR shells executed near the database", () => {
   const page = source("src/app/games/[game]/catalog/page.tsx");
   const shell = source("src/app/games/[game]/catalog/CatalogPageShell.tsx");
+  const vercel = source("vercel.json");
 
   assert.match(page, /export const revalidate = 3600/);
-  assert.match(page, /export const preferredRegion = ["']bom1["']/);
+  assert.deepEqual(JSON.parse(vercel).regions, ["bom1"]);
   assert.doesNotMatch(page, /force-dynamic/);
   assert.doesNotMatch(page, /searchParams:\s*Promise/);
   assert.match(page, /CatalogPageShell/);
@@ -35,9 +36,10 @@ test("catalog data uses one projected RPC and a 50-card cursor page", () => {
 
 test("public catalog API runs in Mumbai and differentiates browse/search caching", () => {
   const route = source("src/app/api/public/catalog/route.ts");
+  const vercel = source("vercel.json");
 
   assert.match(route, /export const runtime = ["']nodejs["']/);
-  assert.match(route, /export const preferredRegion = ["']bom1["']/);
+  assert.deepEqual(JSON.parse(vercel).regions, ["bom1"]);
   assert.match(route, /s-maxage=3600/);
   assert.match(route, /stale-while-revalidate/);
   assert.match(route, /s-maxage=60/);

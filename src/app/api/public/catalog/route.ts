@@ -7,7 +7,6 @@ import {
 } from "@/lib/public-catalog";
 
 export const runtime = "nodejs";
-export const preferredRegion = "bom1";
 export const dynamic = "force-dynamic";
 
 function optionalParam(searchParams: URLSearchParams, key: string, maxLength = 100) {

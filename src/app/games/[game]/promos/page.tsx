@@ -4,7 +4,6 @@ import CatalogPageShell from "../catalog/CatalogPageShell";
 import "../catalog/catalog.css";
 
 export const revalidate = 3600;
-export const preferredRegion = "bom1";
 
 export function generateStaticParams() {
   return publicGameStaticParams();
