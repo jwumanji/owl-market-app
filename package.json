@@ -15,6 +15,7 @@
     "audit:game-boundaries": "node scripts/audit-game-boundaries.mjs",
     "audit:booster-baseline": "node scripts/audit-booster-baseline.mjs",
     "audit:public-performance": "node scripts/audit-public-performance.mjs",
+    "test:catalog-performance": "node --test tests/catalog-performance.test.ts",
     "audit:set-membership": "node scripts/audit-set-membership.mjs",
     "test:image-health": "node --test tests/card-image-health.test.ts",
     "audit:riftbound-pricing": "node scripts/audit-riftbound-pricing-readiness.mjs",

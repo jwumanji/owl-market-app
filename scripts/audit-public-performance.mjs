@@ -23,16 +23,19 @@ const FAIL_SLOW_MS = parseNonNegativeInt(readArg("--fail-slow-ms"), 0);
 const GAME_PROFILES = {
   "one-piece": {
     query: "one_piece",
+    catalogSearch: "Luffy",
     pages: ["markets", "catalog", "rarities", "sets", "characters", "terminal/sealed"],
     characterApi: true,
   },
   riftbound: {
     query: "riftbound",
+    catalogSearch: "Jinx",
     pages: ["markets", "catalog", "rarities", "sets", "champions", "languages", "sales"],
     characterApi: false,
   },
   lorcana: {
     query: "lorcana",
+    catalogSearch: "Mickey",
     pages: ["markets", "catalog", "rarities", "sets", "characters", "franchises", "promos"],
     characterApi: true,
   },
@@ -68,6 +71,12 @@ function endpointsForGames(profiles) {
       `/games/${profile.route}/${page}`,
     ]));
     apis.push(
+      [profile.route, "catalog", `/api/public/catalog?game=${profile.route}`],
+      [
+        profile.route,
+        "catalog search",
+        `/api/public/catalog?game=${profile.route}&q=${encodeURIComponent(profile.catalogSearch ?? "card")}`,
+      ],
       [profile.route, "markets", `/api/markets?game=${profile.query}&limit=20`],
       [profile.route, "markets value", `/api/markets?game=${profile.query}&limit=20&sort=value`],
       [profile.route, "rarities", `/api/rarities?game=${profile.query}`],
@@ -156,6 +165,7 @@ async function fetchTimed(path, accept) {
       "user-agent": "MoonMarketPublicPerformanceAudit/1.0",
     },
   });
+  const ttfbMs = performance.now() - start;
   const text = await response.text();
   return {
     body: text,
@@ -165,6 +175,7 @@ async function fetchTimed(path, accept) {
     ms: performance.now() - start,
     ok: response.ok,
     status: response.status,
+    ttfbMs,
     url,
   };
 }
@@ -180,11 +191,13 @@ async function measureEndpoint(path, accept) {
   }
 
   const timings = samples.map((sample) => sample.ms);
+  const ttfbTimings = samples.map((sample) => sample.ttfbMs);
   const representative = samples[samples.length - 1];
   return {
     ...representative,
     maxMs: Math.max(...timings),
     medianMs: median(timings),
+    medianTtfbMs: median(ttfbTimings),
     minMs: Math.min(...timings),
     samples,
   };
@@ -209,6 +222,9 @@ function analyzeApi(result) {
     const parsed = JSON.parse(result.body);
     if (Array.isArray(parsed)) {
       records = String(parsed.length);
+    } else if (parsed && typeof parsed === "object" && Array.isArray(parsed.cards)) {
+      const total = Number.isFinite(parsed.totalCards) ? `/${parsed.totalCards}` : "";
+      records = `${parsed.cards.length}${total}`;
     } else if (parsed && typeof parsed === "object") {
       records = String(Object.keys(parsed).length);
     }
@@ -240,6 +256,7 @@ async function main() {
       game,
       label,
       analysis.status,
+      formatMs(result.medianTtfbMs),
       formatMs(result.medianMs),
       formatMs(result.minMs),
       formatMs(result.maxMs),
@@ -264,6 +281,7 @@ async function main() {
       game,
       label,
       analysis.status,
+      formatMs(result.medianTtfbMs),
       formatMs(result.medianMs),
       formatMs(result.minMs),
       formatMs(result.maxMs),
@@ -284,13 +302,13 @@ async function main() {
     "## Pages",
     "",
     mdTable(
-      ["Game", "Route", "Status", "Median", "Min", "Max", "HTML", "img", "card refs", "next image", "preloads", "high priority", "cache"],
+      ["Game", "Route", "Status", "TTFB p50", "Total p50", "Min", "Max", "HTML", "img", "card refs", "next image", "preloads", "high priority", "cache"],
       pageRows,
     ),
     "",
     "## APIs",
     "",
-    mdTable(["Game", "Route", "Status", "Median", "Min", "Max", "Body", "Records/keys", "cache"], apiRows),
+    mdTable(["Game", "Route", "Status", "TTFB p50", "Total p50", "Min", "Max", "Body", "Records/total", "cache"], apiRows),
     "",
   ];
 

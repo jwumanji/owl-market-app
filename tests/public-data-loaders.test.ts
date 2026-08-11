@@ -143,7 +143,8 @@ test("Lorcana franchise and promo routes avoid request-time catalog scans", () =
 
   assert.doesNotMatch(promos, /force-dynamic/);
   assert.match(promos, /generateStaticParams/);
-  assert.match(promos, /GameCatalogPage/);
+  assert.match(promos, /CatalogPageShell/);
   assert.match(promos, /variant:\s*"PROMO"/);
+  assert.match(promos, /lockedFilters=\{\{ variant: "PROMO" \}\}/);
   assert.doesNotMatch(promos, /redirect\(/);
 });
