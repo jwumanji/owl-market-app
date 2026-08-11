@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchYuyuteiHtml } from "../src/lib/yuyutei-fetch.ts";
+import { fetchYuyuteiHtml, YuyuteiFetchError } from "../src/lib/yuyutei-fetch.ts";
+import { classifyProviderFailure } from "../src/lib/provider-failure.ts";
 
 const TARGET = "https://example.test/yuyutei";
 const usable = (html: string) => html.includes("expected-listing");
@@ -20,6 +21,34 @@ test("Yuyu-tei fetch prefers direct HTML and falls back safely", async (t) => {
       const result = await fetchYuyuteiHtml(TARGET, usable);
       assert.equal(result.transport, "direct");
       assert.equal(calls, 1);
+    });
+
+    await t.test("preserves a direct rate limit when the optional fallback is unavailable", async () => {
+      delete process.env.SCRAPFLY_API_KEY;
+      globalThis.fetch = async () => new Response("rate limited", { status: 429 });
+
+      await assert.rejects(fetchYuyuteiHtml(TARGET, usable), (error: unknown) => {
+        assert(error instanceof YuyuteiFetchError);
+        assert.equal(error.failures.length, 1);
+        assert.equal(error.failures[0]?.status, 429);
+        const failure = classifyProviderFailure(error);
+        assert.equal(failure.kind, "rate_limit");
+        assert.equal(failure.providerBlocked, false);
+        return true;
+      });
+    });
+
+    await t.test("preserves a direct outage when the optional fallback is unavailable", async () => {
+      delete process.env.SCRAPFLY_API_KEY;
+      globalThis.fetch = async () => new Response("upstream unavailable", { status: 503 });
+
+      await assert.rejects(fetchYuyuteiHtml(TARGET, usable), (error: unknown) => {
+        assert(error instanceof YuyuteiFetchError);
+        const failure = classifyProviderFailure(error);
+        assert.equal(failure.kind, "transient");
+        assert.equal(failure.providerBlocked, false);
+        return true;
+      });
     });
 
     await t.test("uses Scrapfly when the direct page is unusable", async () => {
@@ -54,7 +83,9 @@ test("Yuyu-tei fetch prefers direct HTML and falls back safely", async (t) => {
       await assert.rejects(
         fetchYuyuteiHtml(TARGET, usable),
         (error: unknown) => {
-          assert(error instanceof Error);
+          assert(error instanceof YuyuteiFetchError);
+          assert.equal(error.status, 401);
+          assert.deepEqual(error.failures.map((failure) => failure.status), [503, 401]);
           assert.match(error.message, /direct: HTTP 503/);
           assert.match(error.message, /Scrapfly fallback:.*HTTP 401/);
           assert.doesNotMatch(error.message, /fallback-key-for-test/);

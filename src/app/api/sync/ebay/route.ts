@@ -11,6 +11,15 @@ import {
   writeProviderSyncState,
   type ProviderSyncScope,
 } from "@/lib/provider-sync-state";
+import {
+  classifyProviderFailure,
+  clearProviderFailure,
+  providerFailureHttpStatus,
+  providerRetryDelaySeconds,
+  recordProviderFailure,
+  type ProviderFailure,
+  type ProviderFailureState,
+} from "@/lib/provider-failure";
 
 // Ten sequential provider calls can legitimately take longer than one minute.
 // Keep enough time to persist the cursor and the provider health state.
@@ -82,7 +91,7 @@ interface EbaySaleUpsert {
   sold_at: string | null;
 }
 
-interface EbayCursorState {
+interface EbayCursorState extends ProviderFailureState {
   nextOffset?: number;
   totalCards?: number;
   completedCycles?: number;
@@ -105,6 +114,14 @@ function ebaySyncScope(gameId: string): ProviderSyncScope {
 function isMissingGradeTierColumns(error: { code?: string; message?: string } | null | undefined) {
   const message = error?.message?.toLowerCase() ?? "";
   return error?.code === "PGRST204" || message.includes("grade_label") || message.includes("grade_tier_code");
+}
+
+function isEbayProviderFailure(error: unknown): boolean {
+  if (error instanceof ScrapingdogEbayError) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /scrapingdog_api_key|fetch failed|econn|enotfound|network|socket|abort|timed? ?out/i.test(
+    message
+  );
 }
 
 async function readEbayCursor(
@@ -148,7 +165,15 @@ async function syncEbay(request: Request) {
   }
 
   if (!process.env.SCRAPINGDOG_API_KEY) {
-    return NextResponse.json({ error: "SCRAPINGDOG_API_KEY is not set" }, { status: 500 });
+    return NextResponse.json(
+      {
+        status: "blocked",
+        error: "SCRAPINGDOG_API_KEY is not set",
+        failureKind: "credentials",
+        providerBlocked: true,
+      },
+      { status: 503 }
+    );
   }
 
   const supabase = createServiceClient();
@@ -195,6 +220,24 @@ async function syncEbay(request: Request) {
     }
     cursorState = cursor.state;
     startOffset = reset ? 0 : normalizeIndex(cursorState.nextOffset ?? 0, totalCards);
+
+    const retryAfterSeconds = reset ? 0 : providerRetryDelaySeconds(cursorState);
+    if (retryAfterSeconds > 0) {
+      return NextResponse.json(
+        {
+          provider: "scrapingdog-ebay",
+          game: game.slug,
+          mode: "cursor",
+          status: "deferred",
+          reason: "provider_backoff",
+          failureKind: cursorState.lastFailureKind ?? "unknown",
+          providerBlocked: cursorState.providerBlocked === true,
+          retryNotBefore: cursorState.retryNotBefore,
+          nextOffset: startOffset,
+        },
+        { status: 202, headers: { "retry-after": String(retryAfterSeconds) } }
+      );
+    }
   } else {
     startOffset = Math.max(0, clampInt(searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER));
   }
@@ -214,18 +257,24 @@ async function syncEbay(request: Request) {
   const cardList = (cards ?? []) as CardRow[];
   const errors: string[] = [];
   let cardsProcessed = 0;
+  let cardsAdvanced = 0;
   let salesUpserted = 0;
   let skippedLowPrice = 0;
-  let providerBlocked = false;
-  let providerStatus: number | null = null;
+  let providerFailure: ProviderFailure | null = null;
+  let storageBlocked = false;
+  let providerCalls = 0;
 
   for (let i = 0; i < cardList.length; i++) {
     const card = cardList[i];
     const query = [card.name, card.card_number].filter(Boolean).join(" ").trim();
-    if (!query) continue;
+    if (!query) {
+      cardsAdvanced++;
+      continue;
+    }
 
     // Rate-limit: delay between calls, not before the first or after the last.
-    if (i > 0) await delay(CALL_DELAY_MS);
+    if (providerCalls > 0) await delay(CALL_DELAY_MS);
+    providerCalls++;
 
     try {
       const listings = await fetchSoldListings(query);
@@ -275,21 +324,26 @@ async function syncEbay(request: Request) {
             .from("ebay_sales")
             .upsert(legacyRows, { onConflict: "ebay_item_id" }));
         }
-        if (upErr) errors.push(`${query}: ${upErr.message}`);
-        else salesUpserted += rows.length;
+        if (upErr) {
+          errors.push(`${query}: ${upErr.message}`);
+          storageBlocked = true;
+          break;
+        }
+        salesUpserted += rows.length;
       }
       cardsProcessed++;
+      cardsAdvanced++;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       errors.push(`${query}: ${message}`);
-      if (
-        err instanceof ScrapingdogEbayError &&
-        [401, 403, 429].includes(err.status)
-      ) {
-        providerBlocked = true;
-        providerStatus = err.status;
-        break;
+      if (isEbayProviderFailure(err)) {
+        providerFailure = classifyProviderFailure(err);
+      } else {
+        storageBlocked = true;
       }
+      // Stop at the first fault. The cursor resumes at this card, so
+      // prior idempotent upserts remain durable without spending more credits.
+      break;
     }
   }
 
@@ -299,12 +353,15 @@ async function syncEbay(request: Request) {
   let nextOffset: number | null;
   let wrapped = false;
   let completedCycles = cursorState.completedCycles ?? 0;
+  let nextCursorState: EbayCursorState = cursorState;
 
   if (cursorMode && totalCards !== null) {
-    if (providerBlocked) {
-      // Do not skip cards while the provider account is unavailable. The same
-      // batch should retry as soon as credentials/quota are restored.
-      nextOffset = startOffset;
+    if (providerFailure || storageBlocked) {
+      // Resume at the failed card while preserving earlier completed work.
+      const advanced = startOffset + cardsAdvanced;
+      wrapped = advanced >= totalCards && cardsAdvanced > 0;
+      nextOffset = wrapped ? 0 : advanced;
+      if (wrapped) completedCycles += 1;
     } else {
       const advanced = startOffset + cardList.length;
       wrapped = cardList.length === 0 || advanced >= totalCards;
@@ -312,7 +369,11 @@ async function syncEbay(request: Request) {
       if (wrapped) completedCycles += 1;
     }
 
+    nextCursorState = providerFailure
+      ? recordProviderFailure(cursorState, providerFailure)
+      : clearProviderFailure(cursorState);
     const writeErr = await writeEbayCursor(supabase, game.id, {
+      ...nextCursorState,
       nextOffset,
       totalCards,
       completedCycles,
@@ -320,10 +381,29 @@ async function syncEbay(request: Request) {
       lastProcessed: cardsProcessed,
       lastError: errors.length > 0 ? errors[0] : null,
     });
-    if (writeErr) errors.push(`cursor write: ${writeErr}`);
+    if (writeErr) {
+      errors.push(`cursor write: ${writeErr}`);
+      storageBlocked = true;
+    }
   } else {
-    nextOffset = cardList.length === limit ? startOffset + limit : null;
+    nextOffset = providerFailure || storageBlocked
+      ? startOffset + cardsAdvanced
+      : cardList.length === limit
+        ? startOffset + limit
+        : null;
   }
+
+  const providerBlocked = providerFailure?.providerBlocked ?? false;
+  const providerStatus = providerFailure?.status ?? null;
+  const runStatus = providerFailure
+    ? providerBlocked
+      ? "blocked"
+      : "provider_error"
+    : storageBlocked
+      ? "storage_error"
+      : errors.length > 0
+        ? "partial"
+        : "completed";
 
   const payload = {
     provider: "scrapingdog-ebay",
@@ -333,7 +413,9 @@ async function syncEbay(request: Request) {
     startOffset,
     limit,
     totalCards,
+    status: runStatus,
     cardsProcessed,
+    cardsAdvanced,
     salesUpserted,
     skippedLowPrice,
     nextOffset,
@@ -341,19 +423,31 @@ async function syncEbay(request: Request) {
     completedCycles,
     providerBlocked,
     providerStatus,
+    failureKind: providerFailure?.kind ?? (storageBlocked ? "storage" : null),
+    retryNotBefore: cursorMode ? nextCursorState.retryNotBefore ?? null : null,
     errors: errors.length,
     errorSample: errors.slice(0, 10),
   };
 
-  if (providerBlocked) {
-    console.error("[cron:ebay] provider account unavailable", {
+  if (providerFailure) {
+    console.error("[cron:ebay] provider unavailable", {
       game: game.slug,
       startOffset,
       providerStatus,
+      failureKind: providerFailure.kind,
+      providerBlocked,
+      cardsAdvanced,
     });
   }
 
-  return NextResponse.json(payload, { status: providerBlocked ? 502 : 200 });
+  const responseStatus = providerFailure
+    ? providerFailureHttpStatus(providerFailure)
+    : storageBlocked || errors.some((error) => error.startsWith("cursor write:"))
+      ? 500
+      : errors.length > 0
+        ? 207
+        : 200;
+  return NextResponse.json(payload, { status: responseStatus });
 }
 
 export { syncEbay as GET, syncEbay as POST };

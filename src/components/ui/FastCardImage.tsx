@@ -13,6 +13,7 @@ type FastCardImageProps = {
   loading?: "eager" | "lazy";
   onError?: ReactEventHandler<HTMLImageElement>;
   onLoad?: ReactEventHandler<HTMLImageElement>;
+  quality?: number;
   sizes?: string;
   src: string;
   style?: CSSProperties;
@@ -31,6 +32,7 @@ export default function FastCardImage({
   loading = "lazy",
   onError,
   onLoad,
+  quality,
   sizes,
   src,
   style,
@@ -63,6 +65,7 @@ export default function FastCardImage({
       height={height}
       loading={loading}
       fetchPriority={fetchPriority}
+      quality={quality}
       sizes={sizes}
       className={className}
       style={style}

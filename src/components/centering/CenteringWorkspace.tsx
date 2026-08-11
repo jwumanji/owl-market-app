@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type PointerEvent, type RefObject } from "react";
-import { toPng } from "html-to-image";
 import { useDropzone } from "react-dropzone";
 import type { components, operations } from "@/lib/owl-lens/openapi.generated";
+
+type ToPng = typeof import("html-to-image").toPng;
 
 export type MeasurementResponse =
   operations["measureCardCentering"]["responses"][200]["content"]["application/json"];
@@ -293,13 +294,14 @@ export function reportFileName(cardName: string) {
 export async function downloadReportElement({
   element,
   filename,
-  toPngImpl = toPng,
+  toPngImpl,
 }: {
   element: HTMLElement;
   filename: string;
-  toPngImpl?: typeof toPng;
+  toPngImpl?: ToPng;
 }) {
-  const dataUrl = await toPngImpl(element, {
+  const renderToPng = toPngImpl ?? (await import("html-to-image")).toPng;
+  const dataUrl = await renderToPng(element, {
     cacheBust: true,
     pixelRatio: 2,
     backgroundColor: "#FFF5E4",

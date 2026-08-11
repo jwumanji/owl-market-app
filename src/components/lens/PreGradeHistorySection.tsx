@@ -15,10 +15,10 @@ export default function PreGradeHistorySection() {
 
   useEffect(() => {
     let active = true;
-    loadPreGradeHistory({ search: "", ceiling: null })
+    loadPreGradeHistory({ search: "", ceiling: null, limit: 5 })
       .then((result) => {
         if (!active) return;
-        setRows(result.rows.slice(0, 5));
+        setRows(result.rows);
       })
       .catch(() => {
         if (active) setRows([]);

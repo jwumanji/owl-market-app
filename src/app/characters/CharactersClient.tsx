@@ -177,6 +177,7 @@ function CharAvatar({ sources, name, size = 28 }: { sources: string[]; name: str
       loading="lazy"
       fetchPriority="low"
       sizes={`${size}px`}
+      quality={60}
       className="ch-avatar-img"
       style={{ width: size, height: Math.round(size * 1.4) }}
     />

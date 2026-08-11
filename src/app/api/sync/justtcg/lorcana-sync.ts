@@ -14,6 +14,11 @@ import {
   type JustTCGSet,
   type JustTCGVariant,
 } from "@/lib/justtcg";
+import { retryJustTcgOperation } from "@/lib/justtcg-retry";
+import {
+  classifyProviderFailure,
+  providerFailureHttpStatus,
+} from "@/lib/provider-failure";
 import { authorizeInternalRequest } from "@/lib/internal-api-auth";
 import { justTcgObservedAt } from "@/lib/multitcg/justtcg-shadow-write";
 import { refreshPublicGameSummaries } from "@/lib/public-page-summaries";
@@ -70,7 +75,9 @@ async function fetchProviderCards(sets: JustTCGSet[]) {
   for (let index = 0; index < sets.length; index += FETCH_CONCURRENCY) {
     const batch = await Promise.all(
       sets.slice(index, index + FETCH_CONCURRENCY).map((set) =>
-        fetchCardsBySet(set.id, LORCANA_JUSTTCG_GAME_SLUG)
+        retryJustTcgOperation(() =>
+          fetchCardsBySet(set.id, LORCANA_JUSTTCG_GAME_SLUG)
+        )
       )
     );
     cards.push(...batch.flat());
@@ -222,7 +229,7 @@ export async function syncLorcanaJustTcg(request: Request) {
 
   try {
     const [sets, catalogCards] = await Promise.all([
-      fetchSets(LORCANA_JUSTTCG_GAME_SLUG),
+      retryJustTcgOperation(() => fetchSets(LORCANA_JUSTTCG_GAME_SLUG)),
       loadPaged<CatalogCardRow>(() =>
         supabase
           .from("cards")
@@ -341,6 +348,21 @@ export async function syncLorcanaJustTcg(request: Request) {
       })
       .eq("id", ingestRunId)
       .eq("game_id", game.id);
-    return NextResponse.json({ error: message }, { status: 500 });
+    const isProviderFailure = /justtcg\s+\d{3}|fetch failed|econn|timed? ?out|network/i.test(message);
+    const failure = isProviderFailure ? classifyProviderFailure(error) : null;
+    return NextResponse.json(
+      {
+        status: failure
+          ? failure.providerBlocked
+            ? "blocked"
+            : "provider_error"
+          : "failed",
+        error: message,
+        failureKind: failure?.kind ?? "internal",
+        providerBlocked: failure?.providerBlocked ?? false,
+        providerStatus: failure?.status ?? null,
+      },
+      { status: failure ? providerFailureHttpStatus(failure) : 500 }
+    );
   }
 }

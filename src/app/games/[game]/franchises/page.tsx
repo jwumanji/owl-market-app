@@ -12,18 +12,21 @@ import {
   CATALOG_DATA_TTL_SECONDS,
   publicDataCacheKey,
 } from "@/lib/public-data-cache";
+import {
+  loadLorcanaFranchiseSummaryFallbackRows,
+  type PublicFranchiseSummaryRow,
+} from "@/lib/public-page-summaries";
+import { publicGameStaticParams } from "@/lib/static-game-params";
 import { createCachedServiceClient } from "@/lib/supabase-server";
+import { isMissingPostgrestRpcError } from "@/lib/supabase-rpc-errors";
 import "../catalog/catalog.css";
 import "./franchises.css";
 
 export const revalidate = 3600;
-export const dynamic = "force-dynamic";
 
-const PAGE_SIZE = 1000;
-
-type FranchiseRow = {
-  attribute: string | null;
-};
+export function generateStaticParams() {
+  return publicGameStaticParams();
+}
 
 type Franchise = {
   name: string;
@@ -59,46 +62,39 @@ async function loadFranchisesUncached(gameRouteSlug: string): Promise<FranchiseD
       };
     }
 
-    const rows: FranchiseRow[] = [];
-    for (let from = 0; ; from += PAGE_SIZE) {
-      const { data, error } = await supabase
-        .from("cards")
-        .select("attribute")
-        .eq("game_id", gameResult.game.id)
-        .eq("region", "en")
-        .not("attribute", "is", null)
-        .order("attribute")
-        .range(from, from + PAGE_SIZE - 1);
+    const { data, error } = await supabase.rpc("get_public_lorcana_franchise_summaries", {
+      p_game_id: gameResult.game.id,
+    });
 
-      if (error) {
+    let rows: PublicFranchiseSummaryRow[];
+    if (error) {
+      if (!isMissingPostgrestRpcError(
+        error,
+        "get_public_lorcana_franchise_summaries"
+      )) {
         return {
           ok: false,
           gameName: gameResult.game.name,
           message: error.message,
         };
       }
-
-      const page = (data ?? []) as FranchiseRow[];
-      rows.push(...page);
-      if (page.length < PAGE_SIZE) break;
+      rows = await loadLorcanaFranchiseSummaryFallbackRows(supabase, gameResult.game.id);
+    } else {
+      rows = (data ?? []) as unknown as PublicFranchiseSummaryRow[];
     }
 
-    const counts = new Map<string, number>();
-    for (const row of rows) {
-      const franchise = row.attribute?.trim();
-      if (!franchise) continue;
-      counts.set(franchise, (counts.get(franchise) ?? 0) + 1);
-    }
-
-    const franchises = [...counts]
-      .map(([name, cardCount]) => ({ name, cardCount }))
-      .sort((left, right) => left.name.localeCompare(right.name));
+    const franchises = rows.flatMap((row): Franchise[] => {
+      const name = row.name?.trim();
+      const parsedCount = Number(row.card_count);
+      if (!name || !Number.isFinite(parsedCount) || parsedCount < 1) return [];
+      return [{ name, cardCount: parsedCount }];
+    });
 
     return {
       ok: true,
       game: gameResult.game,
       franchises,
-      totalCards: rows.length,
+      totalCards: franchises.reduce((sum, franchise) => sum + franchise.cardCount, 0),
     };
   } catch (error) {
     return {
@@ -111,7 +107,7 @@ async function loadFranchisesUncached(gameRouteSlug: string): Promise<FranchiseD
 
 function loadFranchises(gameRouteSlug: string) {
   return cachedPublicData(
-    publicDataCacheKey("lorcana-franchise-index", gameRouteSlug),
+    publicDataCacheKey("lorcana-franchise-index-v2-summary", gameRouteSlug),
     () => loadFranchisesUncached(gameRouteSlug),
     CATALOG_DATA_TTL_SECONDS
   );

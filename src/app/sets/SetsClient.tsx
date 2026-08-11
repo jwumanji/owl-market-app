@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { gamePath } from "@/lib/game-routes";
 import { hasLiveSetPricing, hasSetPricing, type SetData } from "./sets-data";
 import SetThumb from "./SetThumb";
@@ -15,6 +15,7 @@ type TypeFilter = "all" | "promo_products" | SetType;
 type ListedTypeFilter = Exclude<TypeFilter, "all">;
 
 const PROMO_PRODUCT_TYPES: SetType[] = ["anniversary", "collection", "special"];
+const SET_ROWS_PER_PAGE = 40;
 
 const TYPE_LABELS: Record<SetType, string> = {
   op: "Booster",
@@ -109,12 +110,14 @@ function HeadlineCard({
   icon,
   metric,
   gameRouteSlug,
+  priority = false,
 }: {
   set: SetData;
   label: string;
   icon: string;
   metric: "30d" | "val" | "year" | "cards";
   gameRouteSlug?: string | null;
+  priority?: boolean;
 }) {
   const colorD = set.color + "22";
   const catalogOnly = isCatalogOnly(set);
@@ -153,7 +156,14 @@ function HeadlineCard({
         {set.year && <span className="sets-v2-hl-year">{set.year}</span>}
       </div>
       <div className="sets-v2-hl-title-row">
-        <SetThumb slug={set.slug} code={set.code} color={set.color} imageUrl={set.imageUrl} variant="headline" priority />
+        <SetThumb
+          slug={set.slug}
+          code={set.code}
+          color={set.color}
+          imageUrl={set.imageUrl}
+          variant="headline"
+          priority={priority}
+        />
         <div className="sets-v2-hl-name">{set.name}</div>
       </div>
       <div className="sets-v2-hl-stat-row">
@@ -188,6 +198,7 @@ export default function SetsClient({
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>("price");
   const [dir, setDir] = useState<SortDir>("desc");
+  const [visibleSetCount, setVisibleSetCount] = useState(SET_ROWS_PER_PAGE);
 
   const sets = initialSets;
   const totalCards = useMemo(() => sets.reduce((acc, s) => acc + (s.cardsTotal ?? s.cards), 0), [sets]);
@@ -253,6 +264,14 @@ export default function SetsClient({
     });
     return list;
   }, [filtered, sort, dir]);
+  const visibleSets = useMemo(
+    () => sorted.slice(0, visibleSetCount),
+    [sorted, visibleSetCount]
+  );
+
+  useEffect(() => {
+    setVisibleSetCount(SET_ROWS_PER_PAGE);
+  }, [typeFilter, yearFilter, search, sort, dir]);
 
   const headlineCards = useMemo(() => {
     if (sets.length === 0) return null;
@@ -322,6 +341,7 @@ export default function SetsClient({
             icon="📈"
             metric={hasReleasedPricing ? "30d" : "cards"}
             gameRouteSlug={gameRouteSlug}
+            priority
           />
           <HeadlineCard
             set={headlineCards.mostValuable}
@@ -423,7 +443,7 @@ export default function SetsClient({
                 </td>
               </tr>
             ) : (
-              sorted.map((s, i) => {
+              visibleSets.map((s, i) => {
                 const catalogOnly = isCatalogOnly(s);
                 const empty = !hasSetPricing(s);
                 return (
@@ -474,6 +494,20 @@ export default function SetsClient({
           </tbody>
         </table>
       </div>
+
+      {visibleSets.length < sorted.length && (
+        <div className="sets-v2-load-more">
+          <span>
+            Showing {visibleSets.length} of {sorted.length} matching sets
+          </span>
+          <button
+            type="button"
+            onClick={() => setVisibleSetCount((count) => count + SET_ROWS_PER_PAGE)}
+          >
+            Load {Math.min(SET_ROWS_PER_PAGE, sorted.length - visibleSets.length)} more
+          </button>
+        </div>
+      )}
 
       <div className="sets-v2-note">
         <div>

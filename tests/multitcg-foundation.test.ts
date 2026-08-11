@@ -91,7 +91,7 @@ test("hardening migration makes locks atomic and correlates pricing identities",
   assert.match(sql, /sealed_product_price_history_product_game_fk/);
 });
 
-test("JustTCG cursor uses one-set invocations and deterministic keyset pagination", () => {
+test("JustTCG cursor uses durable one-set invocations and deterministic keyset pagination", () => {
   const route = fs.readFileSync(
     path.join(process.cwd(), "src/app/api/sync/justtcg/route.ts"),
     "utf8"
@@ -111,7 +111,16 @@ test("JustTCG cursor uses one-set invocations and deterministic keyset paginatio
   assert.match(route, /const LOCK_TTL_MS = 10 \* 60 \* 1000/);
   assert.match(route, /const CURSOR_SETS_PER_INVOCATION = 1/);
   assert.match(route, /retryJustTcgOperation/);
-  assert.match(route, /if \(result\.errors\.length > 0\)/);
+  assert.match(route, /if \(result\.blockingErrors\.length > 0\)/);
+  assert.match(route, /warningCount > 0 \? "partial" : "completed"/);
+  const discoveryLease = route.indexOf("const acquired = await acquireCursorForDiscovery");
+  const providerDiscovery = route.indexOf(
+    "const providerSets = await retryJustTcgOperation(() => fetchJustTcgSets())"
+  );
+  assert.ok(discoveryLease >= 0 && discoveryLease < providerDiscovery);
+  assert.match(route, /rollout\.dualWriteEnabled,\s+preacquiredCursor\s+\)/);
+  assert.match(route, /stateReleaseError = await releaseCursor\([\s\S]+failedState/);
+  assert.doesNotMatch(route, /writeProviderSyncState/);
   assert.match(route, /\.order\("id", \{ ascending: true \}\)/);
   assert.match(route, /query\.gt\("id", afterId\)/);
   assert.doesNotMatch(route, /\.range\(offset, offset \+ PAGE - 1\)/);

@@ -5,6 +5,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { formatPct, pctColor, spreadPct } from "@/lib/utils";
 import RarityBadge from "@/components/ui/RarityBadge";
+import { CARD_HERO_CSS_WIDTH, CARD_HERO_QUALITY } from "@/lib/card-hero-image";
 import { cardDisplayName, cardOfficialIdentity } from "@/lib/card-market-names";
 import { gamePath, gameQueryValue } from "@/lib/game-routes";
 import type {
@@ -378,11 +379,11 @@ export default function CardDetailClient({
             {cardImageSrc ? (
               <Image
                 src={cardImageSrc}
-                sizes="(max-width: 1023px) 230px, 230px"
+                sizes={`${CARD_HERO_CSS_WIDTH}px`}
                 alt={cardDisplayName(card)}
                 width={300}
                 height={420}
-                quality={68}
+                quality={CARD_HERO_QUALITY}
                 priority
                 fetchPriority="high"
                 className="aspect-[5/7] w-full rounded-[18px] object-cover shadow-[0_20px_38px_rgba(74,39,17,0.24)]"

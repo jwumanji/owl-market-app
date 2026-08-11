@@ -3,9 +3,9 @@ import { createServerClient } from "@supabase/ssr";
 import { isAllowedAdminEmail } from "@/lib/admin-auth";
 
 function isProtectedPath(pathname: string) {
-  if (pathname === "/admin/inventory/preview") return false;
   if (pathname.startsWith("/admin")) return true;
   if (pathname.startsWith("/api/admin")) return true;
+  if (pathname.startsWith("/dev")) return true;
   return false;
 }
 
@@ -18,7 +18,10 @@ export async function middleware(request: NextRequest) {
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
   if (!url || !anonKey) {
-    return NextResponse.next();
+    if (request.nextUrl.pathname.startsWith("/api/")) {
+      return NextResponse.json({ error: "Authentication is unavailable." }, { status: 503 });
+    }
+    return new NextResponse("Authentication is unavailable.", { status: 503 });
   }
 
   let response = NextResponse.next({ request });
@@ -61,5 +64,5 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/admin/:path*", "/api/admin/:path*"],
+  matcher: ["/admin/:path*", "/api/admin/:path*", "/dev/:path*"],
 };

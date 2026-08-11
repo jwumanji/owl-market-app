@@ -55,11 +55,6 @@ type CardSampleRow = {
   sets: { slug: string | null; code: string | null; name: string | null } | Array<{ slug: string | null; code: string | null; name: string | null }> | null;
 };
 
-type SourceRecordRow = {
-  record_type: string | null;
-  fetched_at: string | null;
-};
-
 type PriceProviderRow = {
   provider: string | null;
   source_game_slug: string | null;
@@ -76,7 +71,9 @@ type OverviewData =
       rarities: TaxonomyRow[];
       variants: TaxonomyRow[];
       setTypes: TaxonomyRow[];
-      sourceRecords: SourceRecordRow[];
+      sourceRecordCount: number;
+      sourceRecordCountsByType: { set: number; card: number };
+      latestSourceFetch: string | null;
       cardCount: number;
       sampleCards: CardSampleRow[];
       providerMappings: PriceProviderRow[];
@@ -115,7 +112,7 @@ function joinedSet(row: CardSampleRow) {
 async function loadGameOverview(gameRouteSlug: string): Promise<OverviewData> {
   const publicOnly = publicOnlyForCatalogPreview();
   return cachedPublicData(
-    publicDataCacheKey("game-overview-v1", gameRouteSlug, publicOnly),
+    publicDataCacheKey("game-overview-v2-source-counts", gameRouteSlug, publicOnly),
     () => loadGameOverviewUncached(gameRouteSlug, publicOnly),
     PRICE_DATA_TTL_SECONDS
   );
@@ -144,7 +141,10 @@ async function loadGameOverviewUncached(gameRouteSlug: string, publicOnly: boole
       raritiesRes,
       variantsRes,
       setTypesRes,
-      sourceRecordsRes,
+      sourceRecordCountRes,
+      sourceSetCountRes,
+      sourceCardCountRes,
+      latestSourceRecordRes,
       sampleCardsRes,
       providerMappingsRes,
     ] = await Promise.all([
@@ -175,9 +175,25 @@ async function loadGameOverviewUncached(gameRouteSlug: string, publicOnly: boole
         .order("sort_order"),
       supabase
         .from("tcg_source_records")
-        .select("record_type, fetched_at", { count: "exact" })
+        .select("id", { count: "exact", head: true })
+        .eq("game_id", game.id),
+      supabase
+        .from("tcg_source_records")
+        .select("id", { count: "exact", head: true })
         .eq("game_id", game.id)
-        .limit(5000),
+        .eq("record_type", "set"),
+      supabase
+        .from("tcg_source_records")
+        .select("id", { count: "exact", head: true })
+        .eq("game_id", game.id)
+        .eq("record_type", "card"),
+      supabase
+        .from("tcg_source_records")
+        .select("fetched_at")
+        .eq("game_id", game.id)
+        .not("fetched_at", "is", null)
+        .order("fetched_at", { ascending: false })
+        .limit(1),
       supabase
         .from("cards")
         .select(`
@@ -212,7 +228,10 @@ async function loadGameOverviewUncached(gameRouteSlug: string, publicOnly: boole
       raritiesRes.error ? `rarities: ${raritiesRes.error.message}` : null,
       variantsRes.error ? `variants: ${variantsRes.error.message}` : null,
       setTypesRes.error ? `set types: ${setTypesRes.error.message}` : null,
-      sourceRecordsRes.error ? `source records: ${sourceRecordsRes.error.message}` : null,
+      sourceRecordCountRes.error ? `source record count: ${sourceRecordCountRes.error.message}` : null,
+      sourceSetCountRes.error ? `source set count: ${sourceSetCountRes.error.message}` : null,
+      sourceCardCountRes.error ? `source card count: ${sourceCardCountRes.error.message}` : null,
+      latestSourceRecordRes.error ? `latest source record: ${latestSourceRecordRes.error.message}` : null,
       sampleCardsRes.error ? `sample cards: ${sampleCardsRes.error.message}` : null,
       providerMappingsRes.error ? `provider mappings: ${providerMappingsRes.error.message}` : null,
     ].filter(Boolean) as string[];
@@ -235,7 +254,12 @@ async function loadGameOverviewUncached(gameRouteSlug: string, publicOnly: boole
       rarities: (raritiesRes.data ?? []) as TaxonomyRow[],
       variants: (variantsRes.data ?? []) as TaxonomyRow[],
       setTypes: (setTypesRes.data ?? []) as TaxonomyRow[],
-      sourceRecords: (sourceRecordsRes.data ?? []) as SourceRecordRow[],
+      sourceRecordCount: sourceRecordCountRes.count ?? 0,
+      sourceRecordCountsByType: {
+        set: sourceSetCountRes.count ?? 0,
+        card: sourceCardCountRes.count ?? 0,
+      },
+      latestSourceFetch: latestSourceRecordRes.data?.[0]?.fetched_at ?? null,
       cardCount,
       sampleCards: (sampleCardsRes.data ?? []) as unknown as CardSampleRow[],
       providerMappings: (providerMappingsRes.data ?? []) as PriceProviderRow[],
@@ -279,16 +303,8 @@ export default async function GameOverviewPage(
 
   const { game } = data;
   const metadata = game.metadata;
-  const sourceRecordsByType = data.sourceRecords.reduce<Record<string, number>>((acc, record) => {
-    const key = record.record_type ?? "unknown";
-    acc[key] = (acc[key] ?? 0) + 1;
-    return acc;
-  }, {});
-  const latestFetch = data.sourceRecords
-    .map((record) => record.fetched_at)
-    .filter(Boolean)
-    .sort()
-    .at(-1) ?? null;
+  const sourceRecordsByType = data.sourceRecordCountsByType;
+  const latestFetch = data.latestSourceFetch;
   const setTypeById = new Map(data.setTypes.map((type) => [type.id, type]));
   const setTypeCards = data.setTypes.map((type) => {
     const matchingSets = data.sets.filter((set) => set.set_type_id === type.id);
@@ -334,7 +350,7 @@ export default async function GameOverviewPage(
       <div className="game-stat-grid">
         <Metric label="Sets imported" value={formatNumber(data.sets.length)} detail="sets table" />
         <Metric label="Cards imported" value={formatNumber(data.cardCount)} detail="cards table" />
-        <Metric label="Raw records" value={formatNumber(data.sourceRecords.length)} detail="tcg_source_records" />
+        <Metric label="Raw records" value={formatNumber(data.sourceRecordCount)} detail="tcg_source_records" />
         <Metric label="Taxonomy rows" value={formatNumber(taxonomyTotal)} detail="rarities, variants, set types" />
       </div>
 

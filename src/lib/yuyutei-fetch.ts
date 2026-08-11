@@ -9,6 +9,25 @@ export interface YuyuteiFetchResult {
   transport: YuyuteiTransport;
 }
 
+export interface YuyuteiTransportFailure {
+  transport: YuyuteiTransport;
+  status: number | null;
+  message: string;
+}
+
+export class YuyuteiFetchError extends Error {
+  readonly status: number | null;
+  readonly failures: YuyuteiTransportFailure[];
+
+  constructor(message: string, failures: YuyuteiTransportFailure[]) {
+    super(message);
+    this.name = "YuyuteiFetchError";
+    this.failures = failures;
+    // The fallback is the authoritative provider failure when both paths fail.
+    this.status = failures.at(-1)?.status ?? null;
+  }
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -22,6 +41,7 @@ export async function fetchYuyuteiHtml(
   isUsable: (html: string) => boolean
 ): Promise<YuyuteiFetchResult> {
   let directError = "unknown direct-fetch failure";
+  let directStatus: number | null = null;
 
   try {
     const response = await fetch(url, {
@@ -37,6 +57,7 @@ export async function fetchYuyuteiHtml(
     });
 
     if (!response.ok) {
+      directStatus = response.status;
       directError = `HTTP ${response.status}`;
     } else {
       const html = await response.text();
@@ -45,6 +66,20 @@ export async function fetchYuyuteiHtml(
     }
   } catch (error) {
     directError = errorMessage(error);
+    directStatus =
+      error && typeof error === "object" && "status" in error
+        ? Number((error as { status?: unknown }).status) || null
+        : null;
+  }
+
+  // Scrapfly is an optional fallback. If it is not configured, preserve the
+  // direct transport as the causal failure (for example Yuyu 429/503) instead
+  // of misclassifying the absent fallback credential as the upstream fault.
+  if (!process.env.SCRAPFLY_API_KEY) {
+    throw new YuyuteiFetchError(
+      `Yuyu-tei fetch failed (direct: ${directError}; Scrapfly fallback skipped: not configured)`,
+      [{ transport: "direct", status: directStatus, message: directError }]
+    );
   }
 
   try {
@@ -54,8 +89,17 @@ export async function fetchYuyuteiHtml(
     }
     return { html, transport: "scrapfly" };
   } catch (error) {
-    throw new Error(
-      `Yuyu-tei fetch failed (direct: ${directError}; Scrapfly fallback: ${errorMessage(error)})`
+    const fallbackStatus =
+      error && typeof error === "object" && "status" in error
+        ? Number((error as { status?: unknown }).status) || null
+        : null;
+    const fallbackMessage = errorMessage(error);
+    throw new YuyuteiFetchError(
+      `Yuyu-tei fetch failed (direct: ${directError}; Scrapfly fallback: ${fallbackMessage})`,
+      [
+        { transport: "direct", status: directStatus, message: directError },
+        { transport: "scrapfly", status: fallbackStatus, message: fallbackMessage },
+      ]
     );
   }
 }

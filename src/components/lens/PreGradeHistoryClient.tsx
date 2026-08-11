@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import HistoryFilters from "./HistoryFilters";
 import HistoryRow from "./HistoryRow";
 import {
@@ -67,7 +67,12 @@ export default function PreGradeHistoryClient() {
   const [ceiling, setCeiling] = useState<HistoryCeilingFilter>(null);
   const [rows, setRows] = useState<PreGradeSession[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextOffset, setNextOffset] = useState(0);
+  const [total, setTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
 
   const hasFilters = search.trim().length > 0 || ceiling !== null;
 
@@ -82,18 +87,28 @@ export default function PreGradeHistoryClient() {
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    setIsLoadingMore(false);
     setIsLoading(true);
     setError(null);
 
-    loadPreGradeHistory({ search, ceiling })
+    loadPreGradeHistory({ search, ceiling, signal: controller.signal })
       .then((result) => {
         if (!active) return;
         setRows(result.rows);
+        setTotal(result.total);
+        setHasMore(result.hasMore);
+        setNextOffset(result.nextOffset);
       })
       .catch((loadError) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         setError(loadError instanceof Error ? loadError.message : "Could not load pre-grade history.");
         setRows([]);
+        setTotal(0);
+        setHasMore(false);
+        setNextOffset(0);
       })
       .finally(() => {
         if (active) setIsLoading(false);
@@ -101,8 +116,43 @@ export default function PreGradeHistoryClient() {
 
     return () => {
       active = false;
+      controller.abort();
+      loadMoreControllerRef.current?.abort();
     };
   }, [search, ceiling]);
+
+  async function handleLoadMore() {
+    if (!hasMore || isLoadingMore) return;
+    const controller = new AbortController();
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = controller;
+    setIsLoadingMore(true);
+    setError(null);
+    try {
+      const result = await loadPreGradeHistory({
+        search,
+        ceiling,
+        offset: nextOffset,
+        signal: controller.signal,
+      });
+      if (loadMoreControllerRef.current !== controller) return;
+      setRows((current) => {
+        const known = new Set(current.map((row) => row.id));
+        return [...current, ...result.rows.filter((row) => !known.has(row.id))];
+      });
+      setTotal(result.total);
+      setHasMore(result.hasMore);
+      setNextOffset(result.nextOffset);
+    } catch (loadError) {
+      if (controller.signal.aborted) return;
+      setError(loadError instanceof Error ? loadError.message : "Could not load more history.");
+    } finally {
+      if (loadMoreControllerRef.current === controller) {
+        loadMoreControllerRef.current = null;
+        setIsLoadingMore(false);
+      }
+    }
+  }
 
   async function handleRename(id: string, newName: string) {
     const result = await renamePreGradeSession({ id, newName });
@@ -112,6 +162,8 @@ export default function PreGradeHistoryClient() {
   async function handleDelete(id: string) {
     await deletePreGradeSession({ id });
     setRows((current) => current.filter((row) => row.id !== id));
+    setTotal((current) => Math.max(0, current - 1));
+    setNextOffset((current) => Math.max(0, current - 1));
   }
 
   return (
@@ -121,7 +173,7 @@ export default function PreGradeHistoryClient() {
           <p className="mb-2 font-mono text-sm font-semibold uppercase tracking-wider text-owl">Owl Lens</p>
           <h1 className="text-4xl font-bold tracking-tight text-text">Pre-grade history</h1>
           <p className="mt-2 font-mono text-[11px] font-bold uppercase tracking-wider text-text-2">
-            {hasFilters ? `${rows.length} shown` : `${rows.length} saved`}
+            {rows.length < total ? `${rows.length} of ${total} shown` : `${total} saved`}
           </p>
         </div>
         <Link
@@ -161,6 +213,18 @@ export default function PreGradeHistoryClient() {
                 onDelete={handleDelete}
               />
             ))}
+            {hasMore && (
+              <div className="pt-3 text-center">
+                <button
+                  type="button"
+                  onClick={handleLoadMore}
+                  disabled={isLoadingMore}
+                  className="rounded-md border border-border bg-deep px-4 py-2.5 font-mono text-[11px] font-bold uppercase tracking-wider text-text-2 transition-colors hover:border-border-2 hover:text-owl disabled:cursor-wait disabled:opacity-60"
+                >
+                  {isLoadingMore ? "Loading..." : "Load more"}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

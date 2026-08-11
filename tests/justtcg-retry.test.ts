@@ -42,3 +42,22 @@ test("JustTCG does not retry permanent credential or quota failures", async () =
     assert.equal(isRetryableJustTcgError(new Error(message)), false);
   }
 });
+
+test("JustTCG does not immediately retry rate limits or bad requests", async () => {
+  for (const error of [
+    Object.assign(new Error("JustTCG 429: too many requests"), { status: 429 }),
+    Object.assign(new Error("JustTCG 404: set not found"), { status: 404 }),
+  ]) {
+    let attempts = 0;
+    await assert.rejects(
+      retryJustTcgOperation(
+        async () => {
+          attempts += 1;
+          throw error;
+        },
+        { baseDelayMs: 0 }
+      )
+    );
+    assert.equal(attempts, 1);
+  }
+});

@@ -63,14 +63,20 @@ export function historyCeilingParam(filter: HistoryCeilingFilter) {
 export function buildHistoryUrl({
   search,
   ceiling,
+  limit = 50,
+  offset = 0,
 }: {
   search: string;
   ceiling: HistoryCeilingFilter;
+  limit?: number;
+  offset?: number;
 }) {
   const params = new URLSearchParams();
   const trimmedSearch = search.trim();
   if (trimmedSearch) params.set("search", trimmedSearch);
   if (ceiling !== null) params.set("ceiling", historyCeilingParam(ceiling));
+  if (limit !== 50) params.set("limit", String(limit));
+  if (offset > 0) params.set("offset", String(offset));
   const query = params.toString();
   return `/api/centering/history${query ? `?${query}` : ""}`;
 }
@@ -153,22 +159,42 @@ export function formatRelativeTime(value: string | null, now = new Date()) {
 export async function loadPreGradeHistory({
   search,
   ceiling,
+  limit = 50,
+  offset = 0,
+  signal,
   fetchImpl = fetch,
 }: {
   search: string;
   ceiling: HistoryCeilingFilter;
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }) {
-  const response = await fetchImpl(buildHistoryUrl({ search, ceiling }), { cache: "no-store" });
+  const response = await fetchImpl(buildHistoryUrl({ search, ceiling, limit, offset }), {
+    cache: "no-store",
+    signal,
+  });
   if (!response.ok) {
     throw new Error(`Could not load pre-grade history (${response.status}).`);
   }
 
-  const payload = (await response.json()) as { rows?: unknown; count?: unknown };
+  const payload = (await response.json()) as {
+    rows?: unknown;
+    count?: unknown;
+    total?: unknown;
+    offset?: unknown;
+    nextOffset?: unknown;
+    hasMore?: unknown;
+  };
   const rows = Array.isArray(payload.rows) ? (payload.rows as PreGradeSession[]) : [];
   return {
-    rows: filterPreGradeHistoryRows(rows, ceiling),
+    rows,
     count: typeof payload.count === "number" ? payload.count : rows.length,
+    total: typeof payload.total === "number" ? payload.total : rows.length,
+    offset: typeof payload.offset === "number" ? payload.offset : offset,
+    nextOffset: typeof payload.nextOffset === "number" ? payload.nextOffset : offset + rows.length,
+    hasMore: payload.hasMore === true,
   };
 }
 

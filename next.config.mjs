@@ -52,6 +52,22 @@ const nextConfig = {
       { protocol: "https", hostname: "tcgplayer-cdn.tcgplayer.com" },
     ],
   },
+  async headers() {
+    const staticAssetCache = [
+      {
+        key: "Cache-Control",
+        value: "public, max-age=86400, s-maxage=31536000, stale-while-revalidate=604800",
+      },
+    ];
+
+    return [
+      { source: "/brand/:asset*", headers: staticAssetCache },
+      {
+        source: "/sets/:asset*.:ext(jpg|jpeg|png|webp|gif|svg|ico|avif)",
+        headers: staticAssetCache,
+      },
+    ];
+  },
   async redirects() {
     return [
       { source: "/markets", destination: "/games/one-piece/markets", permanent: false },

@@ -16,6 +16,7 @@ import { representativeSealedImageBySet } from "@/lib/market-sealed";
 import { cachedPublicData, CATALOG_DATA_TTL_SECONDS, publicDataCacheKey } from "@/lib/public-data-cache";
 import { firstRelation } from "@/lib/supabase-relations";
 import { buildDistributionSetCodeIndex, distributionSetCode } from "@/lib/set-membership";
+import { isMissingPostgrestRpcError } from "@/lib/supabase-rpc-errors";
 import type { CatalogSetCard } from "./sets-data";
 import {
   PROMO_COLLECTION_CATALOG,
@@ -350,6 +351,67 @@ type CardCore = {
   };
 };
 
+type PublicSetSummaryRow = {
+  set_id: string;
+  set_slug: string;
+  set_code: string;
+  set_name: string;
+  set_year: number | null;
+  set_color: string | null;
+  card_count: number | string | null;
+  priced_count: number | string | null;
+  index_value: number | string | null;
+  chg_1d: number | string | null;
+  chg_7d: number | string | null;
+  chg_30d: number | string | null;
+  volume_7d_value: number | string | null;
+  ath_value: number | string | null;
+  atl_value: number | string | null;
+  top_cards: unknown;
+};
+
+function numericValue(value: unknown, fallback = 0) {
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function nullableNumericValue(value: unknown) {
+  if (value == null) return null;
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function setSummaryTopCards(value: unknown): CardCore[] {
+  if (!Array.isArray(value)) return [];
+
+  return value.flatMap((candidate): CardCore[] => {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return [];
+    const card = candidate as Record<string, unknown>;
+    if (typeof card.id !== "string" || typeof card.name !== "string") return [];
+
+    return [{
+      id: card.id,
+      name: card.name,
+      card_number: typeof card.card_number === "string" ? card.card_number : null,
+      card_image_id: typeof card.card_image_id === "string" ? card.card_image_id : null,
+      rarity: typeof card.rarity === "string" ? card.rarity : "",
+      variant_label: typeof card.variant_label === "string" ? card.variant_label : null,
+      image_url: typeof card.image_url === "string" ? card.image_url : null,
+      image_url_small: typeof card.image_url_small === "string" ? card.image_url_small : null,
+      ps: {
+        market_avg: numericValue(card.market_avg),
+        tcg_market: numericValue(card.tcg_market),
+        chg_1d: nullableNumericValue(card.chg_1d),
+        chg_7d: nullableNumericValue(card.chg_7d),
+        chg_30d: nullableNumericValue(card.chg_30d),
+        volume_7d: numericValue(card.volume_7d),
+        ath: numericValue(card.ath),
+        atl: numericValue(card.atl),
+      },
+    }];
+  });
+}
+
 function toCardCore(cardRow: Record<string, unknown>): CardCore | null {
   const card = withOnePiecePayloadFallbacks(cardRow);
   const ps = firstRelation(card.price_stats as Record<string, number> | Record<string, number>[] | null);
@@ -398,6 +460,187 @@ function chaseDedupeTop(cards: CardCore[]): CardCore[] {
   return Array.from(byNum.values())
     .sort((a, b) => b.ps.tcg_market - a.ps.tcg_market)
     .slice(0, SET_INDEX_TOP_CARD_LIMIT);
+}
+
+type OnePieceFallbackSetMeta = {
+  id: string;
+  slug: string;
+  code: string | null;
+  name: string;
+  year: number | null;
+  color: string | null;
+};
+
+/**
+ * Compatibility path for an application-first rollout. It is deliberately
+ * reachable only when PostgREST says the new aggregation RPC is missing; all
+ * other requests keep the one-row-per-set database path.
+ */
+async function loadOnePieceSetSummariesFallback(
+  supabase: ReturnType<typeof createCachedServiceClient>,
+  gameId: string
+): Promise<PublicSetSummaryRow[]> {
+  const { data: allSets, error: setsError } = await supabase
+    .from("sets")
+    .select("id, slug, code, name, year, color")
+    .eq("game_id", gameId)
+    .order("code");
+
+  if (setsError) throw new Error(setsError.message);
+
+  const setRows = (allSets ?? []) as unknown as OnePieceFallbackSetMeta[];
+  const distributionCodeBySetId = buildDistributionSetCodeIndex(setRows);
+  const dimensionsByCode = new Map<
+    string,
+    OnePieceFallbackSetMeta & { originalCode: string; normalizedCode: string }
+  >();
+
+  for (const set of setRows) {
+    const originalCode = set.code?.trim().toUpperCase() ?? "";
+    if (!originalCode) continue;
+    const normalizedCode = normalizeCode(originalCode);
+    const current = dimensionsByCode.get(normalizedCode);
+    const prefersCanonicalCode = originalCode === normalizedCode
+      && current?.originalCode !== current?.normalizedCode;
+    if (!current || prefersCanonicalCode) {
+      dimensionsByCode.set(normalizedCode, {
+        ...set,
+        originalCode,
+        normalizedCode,
+      });
+    }
+  }
+
+  const cardsByCode = new Map<string, CardCore[]>();
+  const totalRowsByCode = new Map<string, number>();
+  const pageSize = 1000;
+
+  for (let from = 0; ; from += pageSize) {
+    const { data: batch, error: cardsError } = await supabase
+      .from("cards")
+      .select(`
+        id,
+        set_id,
+        game_payload,
+        name,
+        card_number,
+        card_image_id,
+        rarity,
+        variant_label,
+        image_url,
+        image_url_small,
+        price_stats!price_stats_card_game_fk (
+          market_avg,
+          tcg_market,
+          chg_1d,
+          chg_7d,
+          chg_30d,
+          volume_7d,
+          ath,
+          atl
+        )
+      `)
+      .eq("game_id", gameId)
+      .eq("region", "en")
+      .order("id", { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (cardsError) throw new Error(cardsError.message);
+    if (!batch || batch.length === 0) break;
+
+    for (const cardRow of batch as unknown as Record<string, unknown>[]) {
+      const distributionCode = distributionSetCode(
+        { set_id: (cardRow.set_id as string | null) ?? null },
+        distributionCodeBySetId
+      );
+      if (!distributionCode) continue;
+
+      const code = normalizeCode(distributionCode);
+      totalRowsByCode.set(code, (totalRowsByCode.get(code) ?? 0) + 1);
+      const core = toCardCore(cardRow);
+      if (!core) continue;
+      const cards = cardsByCode.get(code) ?? [];
+      cards.push(core);
+      cardsByCode.set(code, cards);
+    }
+
+    if (batch.length < pageSize) break;
+  }
+
+  return [...dimensionsByCode.values()]
+    .map((set): PublicSetSummaryRow => {
+      const cards = cardsByCode.get(set.normalizedCode) ?? [];
+      let indexValue = 0;
+      let weightedChg1d = 0;
+      let weightedChg7d = 0;
+      let weightedChg30d = 0;
+      let chg1dWeight = 0;
+      let chg7dWeight = 0;
+      let chg30dWeight = 0;
+      let volume7dValue = 0;
+      let athValue = 0;
+      let atlValue = 0;
+
+      for (const card of cards) {
+        const price = card.ps.tcg_market;
+        indexValue += price;
+        if (card.ps.chg_1d != null) {
+          weightedChg1d += price * card.ps.chg_1d;
+          chg1dWeight += price;
+        }
+        if (card.ps.chg_7d != null) {
+          weightedChg7d += price * card.ps.chg_7d;
+          chg7dWeight += price;
+        }
+        if (card.ps.chg_30d != null) {
+          weightedChg30d += price * card.ps.chg_30d;
+          chg30dWeight += price;
+        }
+        volume7dValue += card.ps.volume_7d * price;
+        athValue += card.ps.ath || price;
+        atlValue += card.ps.atl || price;
+      }
+
+      return {
+        set_id: set.id,
+        set_slug: set.slug,
+        set_code: set.normalizedCode,
+        set_name: set.name,
+        set_year: set.year,
+        set_color: set.color,
+        card_count: totalRowsByCode.get(set.normalizedCode) ?? 0,
+        priced_count: cards.length,
+        index_value: indexValue,
+        chg_1d: chg1dWeight > 0 ? weightedChg1d / chg1dWeight : null,
+        chg_7d: chg7dWeight > 0 ? weightedChg7d / chg7dWeight : null,
+        chg_30d: chg30dWeight > 0 ? weightedChg30d / chg30dWeight : null,
+        volume_7d_value: volume7dValue,
+        ath_value: athValue,
+        atl_value: atlValue,
+        top_cards: chaseDedupeTop(cards).map((card) => ({
+          id: card.id,
+          name: card.name,
+          card_number: card.card_number,
+          card_image_id: card.card_image_id,
+          rarity: card.rarity,
+          variant_label: card.variant_label,
+          image_url: card.image_url,
+          image_url_small: card.image_url_small,
+          market_avg: card.ps.market_avg,
+          tcg_market: card.ps.tcg_market,
+          chg_1d: card.ps.chg_1d,
+          chg_7d: card.ps.chg_7d,
+          chg_30d: card.ps.chg_30d,
+          volume_7d: card.ps.volume_7d,
+          ath: card.ps.ath,
+          atl: card.ps.atl,
+        })),
+      };
+    })
+    .sort((left, right) =>
+      numericValue(right.index_value) - numericValue(left.index_value)
+      || left.set_code.localeCompare(right.set_code)
+    );
 }
 
 // True 7-day window so the "7D Trend" column actually shows 7 days, not the
@@ -509,42 +752,33 @@ async function loadSetsUncached(options: {
     return loadCatalogOnlySets(supabase, game, { includeCatalogCards: options.includeCatalogCards });
   }
 
-  // 1. All sets meta (for name / year / color lookup keyed by code)
-  const { data: allSets, error: setsErr } = await supabase
-    .from("sets")
-    .select("id, slug, code, name, year, color, card_count")
-    .eq("game_id", game.id)
-    .order("code");
+  const [summaryResult, sealedProductsResult, promoProductMarkets] = await Promise.all([
+    supabase.rpc("get_public_one_piece_set_summaries", { p_game_id: game.id }),
+    supabase
+      .from("sealed_products")
+      .select("set_id, product_type, market_avg, image_url, tcg_product_id")
+      .eq("game_id", game.id)
+      .not("set_id", "is", null)
+      .limit(1000),
+    loadPromoProductMarkets(supabase, game.id),
+  ]);
 
-  if (setsErr) throw new Error(setsErr.message);
+  if (sealedProductsResult.error) throw new Error(sealedProductsResult.error.message);
 
-  type SetMeta = {
-    id: string;
-    slug: string;
-    code: string | null;
-    name: string;
-    year: number | null;
-    color: string | null;
-    card_count: number | null;
-  };
-
-  const setByCode = new Map<string, SetMeta>();
-  const setRows = (allSets ?? []) as unknown as SetMeta[];
-  for (const s of setRows) {
-    if (s.code) setByCode.set(s.code, s);
+  let summaryRows: PublicSetSummaryRow[];
+  if (summaryResult.error) {
+    if (!isMissingPostgrestRpcError(
+      summaryResult.error,
+      "get_public_one_piece_set_summaries"
+    )) {
+      throw new Error(`Set summary lookup failed: ${summaryResult.error.message}`);
+    }
+    summaryRows = await loadOnePieceSetSummariesFallback(supabase, game.id);
+  } else {
+    summaryRows = (summaryResult.data ?? []) as unknown as PublicSetSummaryRow[];
   }
-  const distributionCodeBySetId = buildDistributionSetCodeIndex(setRows);
 
-  const { data: sealedProducts, error: sealedProductsError } = await supabase
-    .from("sealed_products")
-    .select("set_id, product_type, market_avg, image_url, tcg_product_id")
-    .eq("game_id", game.id)
-    .not("set_id", "is", null)
-    .limit(1000);
-
-  if (sealedProductsError) throw new Error(sealedProductsError.message);
-
-  const sealedImageBySetId = representativeSealedImageBySet((sealedProducts ?? []) as Array<{
+  const sealedImageBySetId = representativeSealedImageBySet((sealedProductsResult.data ?? []) as Array<{
     set_id: string | null;
     product_type: string | null;
     market_avg: number | null;
@@ -552,179 +786,72 @@ async function loadSetsUncached(options: {
     tcg_product_id: string | null;
   }>);
 
-  // 2. All cards. Group by the distribution set relationship in JS.
-  const allCards: Record<string, unknown>[] = [];
-  const pageSize = 1000;
-  let from = 0;
-  while (true) {
-    const { data: batch, error: cardsErr } = await supabase
-      .from("cards")
-      .select(`
-        id,
-        set_id,
-        game_payload,
-        name,
-        card_number,
-        card_image_id,
-        rarity,
-        variant_label,
-        image_url,
-        image_url_small,
-        price_stats!price_stats_card_game_fk (
-          market_avg,
-          tcg_market,
-          chg_1d,
-          chg_7d,
-          chg_30d,
-          volume_7d,
-          ath,
-          atl
-        )
-      `)
-      .eq("game_id", game.id)
-      .eq("region", "en")
-      .order("id", { ascending: true })
-      .range(from, from + pageSize - 1);
-
-    if (cardsErr) throw new Error(cardsErr.message);
-    if (!batch || batch.length === 0) break;
-    allCards.push(...batch);
-    if (batch.length < pageSize) break;
-    from += pageSize;
-  }
-
-  const cardsByCode: Record<string, CardCore[]> = {};
-  const totalRowsByCode: Record<string, number> = {};
-
-  for (const cardRow of allCards) {
-    const distributionCode = distributionSetCode(
-      { set_id: (cardRow.set_id as string | null) ?? null },
-      distributionCodeBySetId,
-    );
-    if (!distributionCode) continue;
-    const code = normalizeCode(distributionCode);
-    totalRowsByCode[code] = (totalRowsByCode[code] ?? 0) + 1;
-
-    const core = toCardCore(cardRow);
-    if (!core) continue;
-
-    if (!cardsByCode[code]) cardsByCode[code] = [];
-    cardsByCode[code].push(core);
-  }
-
-  // Surface every code with cards plus every sets-table row even if empty.
-  const allCodes = new Set<string>([
-    ...Object.keys(cardsByCode),
-    ...Object.keys(totalRowsByCode),
-    ...Array.from(setByCode.keys()),
-  ]);
-
-  // 3. Top cards per code
-  const top10ByCode: Record<string, CardCore[]> = {};
-  const allTopIds: string[] = [];
-
-  for (const [code, cards] of Object.entries(cardsByCode)) {
-    const deduped = chaseDedupeTop(cards);
-    top10ByCode[code] = deduped;
-    allTopIds.push(...deduped.map((c) => c.id));
-  }
-
-  // 4. Price history for top cards → sparkline data.
+  const topCardsByCode = new Map(
+    summaryRows.map((row) => [row.set_code, setSummaryTopCards(row.top_cards)] as const)
+  );
+  const allTopIds = summaryRows.flatMap((row) =>
+    (topCardsByCode.get(row.set_code) ?? []).map((card) => card.id)
+  );
   const historyMap = await fetchSparkHistoryMap(supabase, game.id, allTopIds);
 
-  // 5. Compose SetData rows
-  const sets: Array<Record<string, unknown>> = [];
-  const extraSets: Array<Record<string, unknown>> = [];
-
-  for (const code of Array.from(allCodes)) {
-    const cards = cardsByCode[code] ?? [];
-    const meta = setByCode.get(code);
+  const sets: Array<Record<string, unknown>> = summaryRows.map((row) => {
+    const code = normalizeCode(row.set_code);
     const type = classifyType(code);
-    const color = meta?.color || TYPE_COLOR[type] || DEFAULT_COLOR;
-
-    let totalValue = 0;
-    let weightedChg1d = 0;
-    let weightedChg7d = 0;
-    let weightedChg30d = 0;
-    let chg1dWeight = 0;
-    let chg7dWeight = 0;
-    let chg30dWeight = 0;
-    let totalVolume = 0;
-    let totalAth = 0;
-    let totalAtl = 0;
-
-    for (const c of cards) {
-      totalValue += c.ps.tcg_market;
-      if (c.ps.chg_1d != null) {
-        weightedChg1d += c.ps.tcg_market * c.ps.chg_1d;
-        chg1dWeight += c.ps.tcg_market;
-      }
-      if (c.ps.chg_7d != null) {
-        weightedChg7d += c.ps.tcg_market * c.ps.chg_7d;
-        chg7dWeight += c.ps.tcg_market;
-      }
-      if (c.ps.chg_30d != null) {
-        weightedChg30d += c.ps.tcg_market * c.ps.chg_30d;
-        chg30dWeight += c.ps.tcg_market;
-      }
-      totalVolume += (c.ps.volume_7d ?? 0) * (c.ps.tcg_market ?? 1);
-      totalAth += c.ps.ath || c.ps.tcg_market;
-      totalAtl += c.ps.atl || c.ps.tcg_market;
-    }
-
+    const color = row.set_color || TYPE_COLOR[type] || DEFAULT_COLOR;
+    const totalValue = numericValue(row.index_value);
     const price = +totalValue.toFixed(2);
-    const chg1d = chg1dWeight > 0 ? +(weightedChg1d / chg1dWeight).toFixed(1) : null;
-    const chg7d = chg7dWeight > 0 ? +(weightedChg7d / chg7dWeight).toFixed(1) : null;
-    const chg30d = chg30dWeight > 0 ? +(weightedChg30d / chg30dWeight).toFixed(1) : null;
+    const chg1d = nullableNumericValue(row.chg_1d);
+    const chg7d = nullableNumericValue(row.chg_7d);
+    const chg30d = nullableNumericValue(row.chg_30d);
+    const totalAtl = numericValue(row.atl_value);
     const chgMax = totalAtl > 0 ? +(((totalValue - totalAtl) / totalAtl) * 100).toFixed(1) : 0;
-    const up = (chg7d ?? chg30d ?? 0) >= 0;
+    const top = topCardsByCode.get(row.set_code) ?? [];
 
-    const top = top10ByCode[code] ?? [];
-    const spark = composeSetSpark(top, historyMap);
-    const topCards = composeTopCards(top, historyMap);
-
-    const totalRows = totalRowsByCode[code] ?? cards.length;
-    const slug = meta?.slug ?? code.toLowerCase();
-
-    if (cards.length > 0 || totalRows > 0 || meta) {
-      sets.push({
-        slug,
-        code,
-        name: meta?.name ?? code,
-        imageUrl: meta?.id ? sealedImageBySetId.get(meta.id) ?? null : null,
-        year: meta?.year ?? null,
-        type,
-        color,
-        colorD: hexToRgba(color, 0.14),
-        colorBd: hexToRgba(color, 0.3),
-        price,
-        chg7d,
-        chg1d,
-        chg30d,
-        chgMax,
-        cards: cards.length,
-        cardsTotal: totalRows,
-        volume: totalVolume > 0 ? formatVolume(totalVolume) : "— no data",
-        ath: formatPrice(totalAth),
-        atl: formatPrice(totalAtl),
-        up,
-        spark,
-        perf: {
-          h1: formatChg(0),
-          h24: formatChg(chg1d),
-          d7: formatChg(chg7d),
-          m1: formatChg(chg30d),
-          y1: formatChg(chgMax),
-          max: formatChg(chgMax),
-        },
-        perfUp: [true, (chg1d ?? 0) >= 0, (chg7d ?? 0) >= 0, (chg30d ?? 0) >= 0, chgMax >= 0, chgMax >= 0],
-        topCards: options.includeTopCards ? topCards : [],
-        comingSoon: cards.length === 0,
-      });
-    }
-  }
-
-  const promoProductMarkets = await loadPromoProductMarkets(supabase, game.id);
+    return {
+      slug: row.set_slug,
+      code,
+      name: row.set_name,
+      imageUrl: sealedImageBySetId.get(row.set_id) ?? null,
+      year: row.set_year,
+      type,
+      color,
+      colorD: hexToRgba(color, 0.14),
+      colorBd: hexToRgba(color, 0.3),
+      price,
+      chg7d,
+      chg1d,
+      chg30d,
+      chgMax,
+      cards: numericValue(row.priced_count),
+      cardsTotal: numericValue(row.card_count),
+      volume: numericValue(row.volume_7d_value) > 0
+        ? formatVolume(numericValue(row.volume_7d_value))
+        : "— no data",
+      ath: formatPrice(numericValue(row.ath_value)),
+      atl: formatPrice(totalAtl),
+      up: (chg7d ?? chg30d ?? 0) >= 0,
+      spark: composeSetSpark(top, historyMap),
+      perf: {
+        h1: formatChg(0),
+        h24: formatChg(chg1d),
+        d7: formatChg(chg7d),
+        m1: formatChg(chg30d),
+        y1: formatChg(chgMax),
+        max: formatChg(chgMax),
+      },
+      perfUp: [
+        true,
+        (chg1d ?? 0) >= 0,
+        (chg7d ?? 0) >= 0,
+        (chg30d ?? 0) >= 0,
+        chgMax >= 0,
+        chgMax >= 0,
+      ],
+      topCards: options.includeTopCards ? composeTopCards(top, historyMap) : [],
+      comingSoon: numericValue(row.priced_count) === 0,
+    };
+  });
+  const extraSets: Array<Record<string, unknown>> = [];
   const existingSlugs = new Set(sets.map((set) => String(set.slug).toLowerCase()));
   const existingCodes = new Set(sets.map((set) => String(set.code).toUpperCase()));
   for (const promoSet of promoCollectionSets(promoProductMarkets)) {
@@ -750,7 +877,7 @@ export async function loadSets(options: {
   const publicOnly = options.publicOnly ?? !allowsPrivateGamePreview();
   return cachedPublicData(
     publicDataCacheKey(
-      "sets-loader-v3",
+      "sets-loader-v4-summary-rpc",
       options.game ?? "default",
       publicOnly,
       Boolean(options.includeCatalogCards),

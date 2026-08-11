@@ -6,15 +6,14 @@ import { gamePath } from "@/lib/game-routes";
 import { publicGameStaticParams } from "@/lib/static-game-params";
 import { publicOnlyForCatalogPreview, resolveGameScope } from "@/lib/game-scope";
 import {
-  asRiftboundPayload,
   compareRiftboundChampionValue,
   riftboundChampionName,
   stringList,
 } from "@/lib/games/riftbound-catalog";
 import { tcgPlayerProductImageUrl } from "@/lib/market-sealed";
+import { firstRelation } from "@/lib/supabase-relations";
 
 export const revalidate = 3600;
-export const dynamic = "force-dynamic";
 
 export function generateStaticParams() {
   return publicGameStaticParams();
@@ -27,23 +26,23 @@ type CardRow = {
   rarity: string | null;
   variant_label: string | null;
   color: string[] | null;
+  tcg_product_id: string | null;
   image_url: string | null;
   image_url_small: string | null;
   image_url_preview: string | null;
-  game_payload: Record<string, unknown> | null;
+  supertype: string | null;
+  tags: string[] | null;
   sets: { code: string | null; name: string | null } | Array<{ code: string | null; name: string | null }> | null;
+  price_stats: PriceRow | PriceRow[] | null;
 };
 
 type PriceRow = {
-  card_id: string;
   tcg_market: number | string | null;
   market_avg: number | string | null;
   chg_1d: number | string | null;
   chg_7d: number | string | null;
   chg_30d: number | string | null;
 };
-
-type ExternalIdRow = { card_id: string; external_id: string };
 
 type ChampionCard = CardRow & {
   price: number | null;
@@ -110,75 +109,60 @@ function trendSpark(current: number, change: number | null) {
   });
 }
 
-async function loadRows(gameId: string) {
+async function loadChampionCards(gameId: string) {
   const supabase = createCachedServiceClient();
   const cards: CardRow[] = [];
-  const prices: PriceRow[] = [];
-  const externalIds: ExternalIdRow[] = [];
 
   for (let from = 0; ; from += 1000) {
     const result = await supabase
       .from("cards")
-      .select("id, card_number, name, rarity, variant_label, color, image_url, image_url_small, image_url_preview, game_payload, sets!cards_set_game_fk(code, name)")
+      .select(`
+        id,
+        card_number,
+        name,
+        rarity,
+        variant_label,
+        color,
+        tcg_product_id,
+        image_url,
+        image_url_small,
+        image_url_preview,
+        supertype:game_payload->card->>supertype,
+        tags:game_payload->card->tags,
+        sets!cards_set_game_fk(code, name),
+        price_stats!price_stats_card_game_fk(tcg_market, market_avg, chg_1d, chg_7d, chg_30d)
+      `)
       .eq("game_id", gameId)
       .eq("region", "en")
+      .or("game_payload->card->>supertype.eq.Champion,game_payload->card->>supertype.eq.Signature")
       .order("card_number")
       .range(from, from + 999);
     if (result.error) throw new Error(result.error.message);
-    const page = (result.data ?? []) as CardRow[];
+    const page = (result.data ?? []) as unknown as CardRow[];
     cards.push(...page);
     if (page.length < 1000) break;
   }
 
-  for (let from = 0; ; from += 1000) {
-    const result = await supabase
-      .from("price_stats")
-      .select("card_id, tcg_market, market_avg, chg_1d, chg_7d, chg_30d")
-      .eq("game_id", gameId)
-      .range(from, from + 999);
-    if (result.error) throw new Error(result.error.message);
-    const page = (result.data ?? []) as PriceRow[];
-    prices.push(...page);
-    if (page.length < 1000) break;
-  }
-
-  for (let from = 0; ; from += 1000) {
-    const result = await supabase
-      .from("card_external_ids")
-      .select("card_id, external_id")
-      .eq("game_id", gameId)
-      .eq("provider", "tcgplayer")
-      .eq("external_type", "product_id")
-      .range(from, from + 999);
-    if (result.error) throw new Error(result.error.message);
-    const page = (result.data ?? []) as ExternalIdRow[];
-    externalIds.push(...page);
-    if (page.length < 1000) break;
-  }
-
-  return { cards, prices, externalIds };
+  return cards;
 }
 
-function groupChampions(cards: CardRow[], prices: PriceRow[], externalIds: ExternalIdRow[]) {
+function groupChampions(cards: CardRow[]) {
   const knownChampions = new Set<string>();
   for (const card of cards) {
-    const payload = asRiftboundPayload(card.game_payload);
+    if (card.supertype !== "Champion") continue;
     const champion = riftboundChampionName({
       name: card.name,
-      supertype: typeof payload.supertype === "string" ? payload.supertype : null,
-      tags: stringList(payload.tags),
+      supertype: card.supertype,
+      tags: stringList(card.tags),
     });
     if (champion) knownChampions.add(champion);
   }
 
-  const priceByCard = new Map(prices.map((row) => [row.card_id, row]));
-  const productIdByCard = new Map(externalIds.map((row) => [row.card_id, row.external_id]));
   const groups = new Map<string, ChampionGroup>();
 
   for (const card of cards) {
-    const payload = asRiftboundPayload(card.game_payload);
-    const supertype = typeof payload.supertype === "string" ? payload.supertype : null;
-    const tags = stringList(payload.tags);
+    const supertype = card.supertype;
+    const tags = stringList(card.tags);
     const champion = riftboundChampionName({ name: card.name, supertype, tags }, knownChampions)
       ?? tags.find((tag) => knownChampions.has(tag))
       ?? null;
@@ -202,13 +186,13 @@ function groupChampions(cards: CardRow[], prices: PriceRow[], externalIds: Exter
     if (set?.code || set?.name) group.sets.add(set.code ?? set.name ?? "");
     for (const domain of stringList(card.color)) group.domains.add(domain);
 
-    const priceStats = priceByCard.get(card.id) ?? null;
+    const priceStats = firstRelation(card.price_stats);
     const price = priceStats
       ? finitePrice(priceStats.tcg_market) ?? finitePrice(priceStats.market_avg)
       : null;
     const imageUrl = card.image_url_preview
       ?? card.image_url
-      ?? tcgPlayerProductImageUrl(productIdByCard.get(card.id))
+      ?? tcgPlayerProductImageUrl(card.tcg_product_id)
       ?? card.image_url_small;
     group.cards.push({ ...card, price, imageUrl, priceStats });
 
@@ -300,8 +284,8 @@ export default async function RiftboundChampionsPage(props: {
   let groups: ChampionGroup[] = [];
   let loadError: string | null = null;
   try {
-    const { cards, prices, externalIds } = await loadRows(gameResult.game.id);
-    groups = groupChampions(cards, prices, externalIds);
+    const cards = await loadChampionCards(gameResult.game.id);
+    groups = groupChampions(cards);
   } catch (error) {
     loadError = error instanceof Error ? error.message : "The champion index could not be loaded.";
   }

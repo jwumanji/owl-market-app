@@ -1,5 +1,6 @@
 import InventoryShell from "./InventoryShell";
 import AdminGameSwitcher from "../AdminGameSwitcher";
+import { redirect } from "next/navigation";
 import type { CenteringCeiling, InventoryRow } from "./InventoryTabs";
 import { loadBundleSummaries } from "../bundles/bundle-data";
 import { loadOrderSummaries } from "../orders/order-data";
@@ -12,6 +13,7 @@ import {
 import { resolveGameScope } from "@/lib/game-scope";
 import { loadAdminGameOptions, type AdminGameOption } from "@/lib/admin-games";
 import { createServiceClient } from "@/lib/supabase-server";
+import { isMissingPostgrestRpcError } from "@/lib/supabase-rpc-errors";
 import { CATALOG_MATCH_STATUSES, type CatalogMatchStatus, type GradedRating } from "@/lib/inventory-options";
 
 export const dynamic = "force-dynamic";
@@ -67,14 +69,30 @@ type CardLookupRow = {
 };
 
 type InventoryPageSearchParams = {
+  [key: string]: string | string[] | undefined;
   status?: string | string[];
   centering?: string | string[];
   game?: string | string[];
+  page?: string | string[];
 };
 
 const INVENTORY_STATUS_FILTERS = ["new", "grading", "sale", "ship", "sold"] as const;
 type InventoryStatusFilter = (typeof INVENTORY_STATUS_FILTERS)[number];
+type InventoryStatusQuantities = Record<InventoryStatusFilter, number>;
+type InventoryDashboardSummary = {
+  statusQuantities: InventoryStatusQuantities;
+  psa10StatusQuantities: InventoryStatusQuantities;
+  psa10CandidateCount: number;
+  psa10CandidateQuantity: number;
+  standaloneShippingItemCount: number;
+  openShippingOrderCount: number;
+  shippedOrderCount: number;
+  error: { message: string } | null;
+};
 const CENTERING_CEILING_VALUES = new Set<CenteringCeiling>(["PSA_10", "PSA_9", "PSA_8", "PSA_7", "BELOW_PSA_7"]);
+const INVENTORY_PAGE_SIZE = 100;
+const INVENTORY_FALLBACK_PAGE_SIZE = 1000;
+const INVENTORY_DASHBOARD_RPC = "get_inventory_dashboard_summary";
 
 function getInitialStatusFilter(searchParams?: InventoryPageSearchParams): InventoryStatusFilter | "all" {
   const status = Array.isArray(searchParams?.status) ? searchParams?.status[0] : searchParams?.status;
@@ -91,6 +109,36 @@ function getInitialPsa10CandidatesOnly(searchParams?: InventoryPageSearchParams)
 function getInitialGame(searchParams?: InventoryPageSearchParams) {
   const game = Array.isArray(searchParams?.game) ? searchParams?.game[0] : searchParams?.game;
   return game?.trim() || null;
+}
+
+function getInitialPage(searchParams?: InventoryPageSearchParams) {
+  const page = Array.isArray(searchParams?.page) ? searchParams?.page[0] : searchParams?.page;
+  if (page === undefined) return { value: 1, invalid: false };
+
+  const parsed = Number(page);
+  return Number.isSafeInteger(parsed) && parsed > 0
+    ? { value: parsed, invalid: false }
+    : { value: 1, invalid: true };
+}
+
+function emptyStatusQuantities(): InventoryStatusQuantities {
+  return { new: 0, grading: 0, sale: 0, ship: 0, sold: 0 };
+}
+
+function inventoryPageHref(searchParams: InventoryPageSearchParams | undefined, page: number) {
+  const params = new URLSearchParams();
+  for (const [key, rawValue] of Object.entries(searchParams ?? {})) {
+    const values = Array.isArray(rawValue) ? rawValue : [rawValue];
+    for (const value of values) {
+      if (typeof value === "string") params.append(key, value);
+    }
+  }
+
+  if (page <= 1) params.delete("page");
+  else params.set("page", String(page));
+
+  const query = params.toString();
+  return query ? `/admin/inventory?${query}` : "/admin/inventory";
 }
 
 const INVENTORY_SELECT_WITH_PSA = `
@@ -216,6 +264,315 @@ function toInventoryRow(
   };
 }
 
+async function loadInventoryDashboardSummary(
+  supabase: ReturnType<typeof createServiceClient>,
+  gameId: string
+): Promise<InventoryDashboardSummary> {
+  const statusQuantities = emptyStatusQuantities();
+  const psa10StatusQuantities = emptyStatusQuantities();
+  const summaryResult = await supabase.rpc(INVENTORY_DASHBOARD_RPC, {
+    p_game_id: gameId,
+  });
+
+  if (!summaryResult.error) {
+    let psa10CandidateCount = 0;
+    let psa10CandidateQuantity = 0;
+    let standaloneShippingItemCount = 0;
+    let openShippingOrderCount = 0;
+    let shippedOrderCount = 0;
+    for (const row of (summaryResult.data ?? []) as Array<{
+      status: string;
+      total_quantity: number | string;
+      psa10_quantity: number | string;
+      psa10_item_count: number | string;
+      standalone_shipping_item_count: number | string;
+      open_shipping_order_count: number | string;
+      shipped_order_count: number | string;
+    }>) {
+      if (INVENTORY_STATUS_FILTERS.includes(row.status as InventoryStatusFilter)) {
+        const status = row.status as InventoryStatusFilter;
+        statusQuantities[status] = Number(row.total_quantity) || 0;
+        psa10StatusQuantities[status] = Number(row.psa10_quantity) || 0;
+        psa10CandidateCount += Number(row.psa10_item_count) || 0;
+        psa10CandidateQuantity += Number(row.psa10_quantity) || 0;
+        standaloneShippingItemCount += Number(row.standalone_shipping_item_count) || 0;
+        openShippingOrderCount = Math.max(openShippingOrderCount, Number(row.open_shipping_order_count) || 0);
+        shippedOrderCount = Math.max(shippedOrderCount, Number(row.shipped_order_count) || 0);
+      }
+    }
+    return {
+      statusQuantities,
+      psa10StatusQuantities,
+      psa10CandidateCount,
+      psa10CandidateQuantity,
+      standaloneShippingItemCount,
+      openShippingOrderCount,
+      shippedOrderCount,
+      error: null,
+    };
+  }
+
+  if (!isMissingPostgrestRpcError(summaryResult.error, INVENTORY_DASHBOARD_RPC)) {
+    return {
+      statusQuantities,
+      psa10StatusQuantities,
+      psa10CandidateCount: 0,
+      psa10CandidateQuantity: 0,
+      standaloneShippingItemCount: 0,
+      openShippingOrderCount: 0,
+      shippedOrderCount: 0,
+      error: summaryResult.error,
+    };
+  }
+
+  // Deploy-safe fallback while the bounded summary RPC rolls out. Scan every
+  // row in a stable order so PostgREST's per-response cap cannot truncate totals.
+  let psa10CandidateCount = 0;
+  let psa10CandidateQuantity = 0;
+  const fallbackShippingItemIds = new Set<string>();
+  for (let from = 0; ; ) {
+    const fallback = await supabase
+      .from("inventory_items")
+      .select(`
+        id,
+        status,
+        quantity,
+        ${INVENTORY_CENTERING_LATEST_RELATION}(psa_ceiling)
+      `, { count: "exact" })
+      .eq("game_id", gameId)
+      .order("id", { ascending: true })
+      .range(from, from + INVENTORY_FALLBACK_PAGE_SIZE - 1);
+
+    if (fallback.error) {
+      return {
+        statusQuantities,
+        psa10StatusQuantities,
+        psa10CandidateCount,
+        psa10CandidateQuantity,
+        standaloneShippingItemCount: 0,
+        openShippingOrderCount: 0,
+        shippedOrderCount: 0,
+        error: fallback.error,
+      };
+    }
+
+    if (typeof fallback.count !== "number") {
+      return {
+        statusQuantities,
+        psa10StatusQuantities,
+        psa10CandidateCount,
+        psa10CandidateQuantity,
+        standaloneShippingItemCount: 0,
+        openShippingOrderCount: 0,
+        shippedOrderCount: 0,
+        error: { message: "Could not verify the complete inventory fallback row count." },
+      };
+    }
+
+    const rows = (fallback.data ?? []) as unknown as Array<{
+      id: string;
+      status: string;
+      quantity: number | string;
+      inventory_centering_latest?: InventoryCenteringLatestRelation;
+    }>;
+    for (const row of rows) {
+      if (!INVENTORY_STATUS_FILTERS.includes(row.status as InventoryStatusFilter)) continue;
+      const status = row.status as InventoryStatusFilter;
+      const quantity = Number(row.quantity) || 0;
+      statusQuantities[status] += quantity;
+      if (status === "ship") fallbackShippingItemIds.add(row.id);
+
+      if (normalizeCenteringCeiling(row.inventory_centering_latest ?? null) === "PSA_10") {
+        psa10StatusQuantities[status] += quantity;
+        psa10CandidateCount += 1;
+        psa10CandidateQuantity += quantity;
+      }
+    }
+
+    if (from + rows.length >= fallback.count) break;
+    if (rows.length === 0) {
+      return {
+        statusQuantities,
+        psa10StatusQuantities,
+        psa10CandidateCount,
+        psa10CandidateQuantity,
+        standaloneShippingItemCount: 0,
+        openShippingOrderCount: 0,
+        shippedOrderCount: 0,
+        error: { message: "Inventory fallback paging stopped before every row was loaded." },
+      };
+    }
+    from += rows.length;
+  }
+
+  const openOrderIds = new Set<string>();
+  let shippedOrderCount = 0;
+  for (let from = 0; ; ) {
+    const fallbackOrders = await supabase
+      .from("customer_orders")
+      .select("id, marked_shipped", { count: "exact" })
+      .eq("game_id", gameId)
+      .order("id", { ascending: true })
+      .range(from, from + INVENTORY_FALLBACK_PAGE_SIZE - 1);
+
+    if (fallbackOrders.error) {
+      return {
+        statusQuantities,
+        psa10StatusQuantities,
+        psa10CandidateCount,
+        psa10CandidateQuantity,
+        standaloneShippingItemCount: 0,
+        openShippingOrderCount: 0,
+        shippedOrderCount,
+        error: fallbackOrders.error,
+      };
+    }
+
+    if (typeof fallbackOrders.count !== "number") {
+      return {
+        statusQuantities,
+        psa10StatusQuantities,
+        psa10CandidateCount,
+        psa10CandidateQuantity,
+        standaloneShippingItemCount: 0,
+        openShippingOrderCount: 0,
+        shippedOrderCount,
+        error: { message: "Could not verify the complete customer order fallback row count." },
+      };
+    }
+
+    const rows = (fallbackOrders.data ?? []) as Array<{
+      id: string;
+      marked_shipped: boolean;
+    }>;
+    for (const row of rows) {
+      if (row.marked_shipped) shippedOrderCount += 1;
+      else openOrderIds.add(row.id);
+    }
+
+    if (from + rows.length >= fallbackOrders.count) break;
+    if (rows.length === 0) {
+      return {
+        statusQuantities,
+        psa10StatusQuantities,
+        psa10CandidateCount,
+        psa10CandidateQuantity,
+        standaloneShippingItemCount: 0,
+        openShippingOrderCount: 0,
+        shippedOrderCount,
+        error: { message: "Customer order fallback paging stopped before every row was loaded." },
+      };
+    }
+    from += rows.length;
+  }
+
+  const openOrderInventoryItemIds = new Set<string>();
+  if (openOrderIds.size > 0) {
+    for (let from = 0; ; ) {
+      const fallbackOrderItems = await supabase
+        .from("customer_order_items")
+        .select("id, order_id, inventory_item_id", { count: "exact" })
+        .eq("game_id", gameId)
+        .order("id", { ascending: true })
+        .range(from, from + INVENTORY_FALLBACK_PAGE_SIZE - 1);
+
+      if (fallbackOrderItems.error) {
+        return {
+          statusQuantities,
+          psa10StatusQuantities,
+          psa10CandidateCount,
+          psa10CandidateQuantity,
+          standaloneShippingItemCount: 0,
+          openShippingOrderCount: openOrderIds.size,
+          shippedOrderCount,
+          error: fallbackOrderItems.error,
+        };
+      }
+
+      if (typeof fallbackOrderItems.count !== "number") {
+        return {
+          statusQuantities,
+          psa10StatusQuantities,
+          psa10CandidateCount,
+          psa10CandidateQuantity,
+          standaloneShippingItemCount: 0,
+          openShippingOrderCount: openOrderIds.size,
+          shippedOrderCount,
+          error: { message: "Could not verify the complete order item fallback row count." },
+        };
+      }
+
+      const rows = (fallbackOrderItems.data ?? []) as Array<{
+        order_id: string;
+        inventory_item_id: string;
+      }>;
+      for (const row of rows) {
+        if (openOrderIds.has(row.order_id)) openOrderInventoryItemIds.add(row.inventory_item_id);
+      }
+
+      if (from + rows.length >= fallbackOrderItems.count) break;
+      if (rows.length === 0) {
+        return {
+          statusQuantities,
+          psa10StatusQuantities,
+          psa10CandidateCount,
+          psa10CandidateQuantity,
+          standaloneShippingItemCount: 0,
+          openShippingOrderCount: openOrderIds.size,
+          shippedOrderCount,
+          error: { message: "Order item fallback paging stopped before every row was loaded." },
+        };
+      }
+      from += rows.length;
+    }
+  }
+
+  const standaloneShippingItemCount = Array.from(fallbackShippingItemIds).reduce(
+    (count, itemId) => count + (openOrderInventoryItemIds.has(itemId) ? 0 : 1),
+    0
+  );
+
+  return {
+    statusQuantities,
+    psa10StatusQuantities,
+    psa10CandidateCount,
+    psa10CandidateQuantity,
+    standaloneShippingItemCount,
+    openShippingOrderCount: openOrderIds.size,
+    shippedOrderCount,
+    error: null,
+  };
+}
+
+async function loadFilteredInventoryCount(
+  supabase: ReturnType<typeof createServiceClient>,
+  gameId: string,
+  statusFilter: InventoryStatusFilter | "all",
+  psa10CandidatesOnly: boolean
+) {
+  let query = supabase
+    .from("inventory_items")
+    .select(psa10CandidatesOnly ? inventorySelectWithCentering("id", true) : "id", {
+      count: "exact",
+      head: true,
+    })
+    .eq("game_id", gameId);
+
+  if (statusFilter !== "all") query = query.eq("status", statusFilter);
+  if (psa10CandidatesOnly) {
+    query = query.eq("inventory_centering_latest.psa_ceiling", "PSA_10");
+  }
+
+  const result = await query;
+  if (!result.error && typeof result.count !== "number") {
+    return {
+      count: 0,
+      error: { message: "Could not verify the complete filtered inventory row count." },
+    };
+  }
+  return { count: result.count ?? 0, error: result.error };
+}
+
 export default async function AdminInventoryPage(
   props: {
     searchParams?: Promise<InventoryPageSearchParams | Promise<InventoryPageSearchParams>>;
@@ -226,6 +583,8 @@ export default async function AdminInventoryPage(
   const initialStatusFilter = getInitialStatusFilter(resolvedSearchParams);
   const initialPsa10CandidatesOnly = getInitialPsa10CandidatesOnly(resolvedSearchParams);
   const initialGame = getInitialGame(resolvedSearchParams);
+  const initialPageRequest = getInitialPage(resolvedSearchParams);
+  const initialPage = initialPageRequest.value;
   let supabase;
   let configError: string | null = null;
 
@@ -255,6 +614,29 @@ export default async function AdminInventoryPage(
     }
   }
 
+  const inventoryCountResult = supabase && gameId
+    ? await loadFilteredInventoryCount(
+        supabase,
+        gameId,
+        initialStatusFilter,
+        initialPsa10CandidatesOnly
+      )
+    : { count: 0, error: null };
+  const inventoryCount = inventoryCountResult.count;
+  const totalPages = Math.max(1, Math.ceil(inventoryCount / INVENTORY_PAGE_SIZE));
+
+  if (
+    supabase &&
+    gameId &&
+    !inventoryCountResult.error &&
+    (initialPageRequest.invalid || initialPage > totalPages)
+  ) {
+    redirect(inventoryPageHref(resolvedSearchParams, initialPageRequest.invalid ? 1 : totalPages));
+  }
+
+  const currentPage = Math.min(initialPage, totalPages);
+  const pageOffset = (currentPage - 1) * INVENTORY_PAGE_SIZE;
+
   const inventoryResult = supabase && gameId
     ? await (() => {
         let query = supabase
@@ -262,11 +644,17 @@ export default async function AdminInventoryPage(
           .select(inventorySelectWithCentering(INVENTORY_SELECT_WITH_PSA, initialPsa10CandidatesOnly))
           .eq("game_id", gameId);
 
+        if (initialStatusFilter !== "all") {
+          query = query.eq("status", initialStatusFilter);
+        }
         if (initialPsa10CandidatesOnly) {
           query = query.eq("inventory_centering_latest.psa_ceiling", "PSA_10");
         }
 
-        return query.order("created_at", { ascending: false }).order("id", { ascending: false });
+        return query
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(pageOffset, pageOffset + INVENTORY_PAGE_SIZE - 1);
       })()
     : { data: null, error: null };
 
@@ -311,11 +699,17 @@ export default async function AdminInventoryPage(
       .select(inventorySelectWithCentering(fallbackInventorySelect, initialPsa10CandidatesOnly))
       .eq("game_id", gameId);
 
+    if (initialStatusFilter !== "all") {
+      fallbackQuery = fallbackQuery.eq("status", initialStatusFilter);
+    }
     if (initialPsa10CandidatesOnly) {
       fallbackQuery = fallbackQuery.eq("inventory_centering_latest.psa_ceiling", "PSA_10");
     }
 
-    const baseResult = await fallbackQuery.order("created_at", { ascending: false }).order("id", { ascending: false });
+    const baseResult = await fallbackQuery
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(pageOffset, pageOffset + INVENTORY_PAGE_SIZE - 1);
     data = ((baseResult.data ?? []) as unknown as Record<string, unknown>[]).map((row) => ({
       ...row,
       ...(missingPsaColumns
@@ -363,13 +757,29 @@ export default async function AdminInventoryPage(
   }
 
   const items = inventoryRows.map((row) => toInventoryRow(row, cardMap, customCardMap));
-  const totalQuantity = items.reduce((sum, item) => sum + item.quantity, 0);
-  const orderResult = supabase && gameSlug
-    ? await loadOrderSummaries(gameSlug)
-    : { data: [], error: null };
-  const bundleResult = supabase && gameSlug
-    ? await loadBundleSummaries(gameSlug)
-    : { data: [], error: null };
+  const [dashboardSummary, orderResult, bundleResult] = await Promise.all([
+    supabase && gameId
+      ? loadInventoryDashboardSummary(supabase, gameId)
+      : Promise.resolve<InventoryDashboardSummary>({
+          statusQuantities: emptyStatusQuantities(),
+          psa10StatusQuantities: emptyStatusQuantities(),
+          psa10CandidateCount: 0,
+          psa10CandidateQuantity: 0,
+          standaloneShippingItemCount: 0,
+          openShippingOrderCount: 0,
+          shippedOrderCount: 0,
+          error: null,
+        }),
+    supabase && gameSlug
+      ? loadOrderSummaries(gameSlug)
+      : Promise.resolve({ data: [], error: null }),
+    supabase && gameSlug
+      ? loadBundleSummaries(gameSlug)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+  const totalQuantity = initialPsa10CandidatesOnly
+    ? dashboardSummary.psa10CandidateQuantity
+    : Object.values(dashboardSummary.statusQuantities).reduce((sum, quantity) => sum + quantity, 0);
 
   return (
     <section className="mx-auto max-w-[1920px] px-5 py-8 sm:px-7 lg:px-10 xl:px-12">
@@ -395,9 +805,9 @@ export default async function AdminInventoryPage(
         </div>
       </div>
 
-      {configError || gameScopeError || error || cardError ? (
+      {configError || gameScopeError || inventoryCountResult.error || error || cardError || dashboardSummary.error ? (
         <div className="rounded-lg border border-loss-2/40 bg-[#FBE3E3] p-4 text-base text-ink">
-          Inventory query failed: {configError ?? gameScopeError ?? error?.message ?? cardError?.message}
+          Inventory query failed: {configError ?? gameScopeError ?? inventoryCountResult.error?.message ?? error?.message ?? cardError?.message ?? dashboardSummary.error?.message}
         </div>
       ) : (
         <>
@@ -407,6 +817,7 @@ export default async function AdminInventoryPage(
             </div>
           )}
           <InventoryShell
+            key={`${gameSlug ?? "unknown"}:${initialStatusFilter}:${initialPsa10CandidatesOnly ? "psa10" : "all"}:${currentPage}`}
             items={items}
             orders={orderResult.data}
             ordersError={orderResult.error}
@@ -415,6 +826,19 @@ export default async function AdminInventoryPage(
             initialStatusFilter={initialStatusFilter}
             initialPsa10CandidatesOnly={initialPsa10CandidatesOnly}
             gameSlug={gameSlug ?? undefined}
+            statusQuantities={
+              initialPsa10CandidatesOnly
+                ? dashboardSummary.psa10StatusQuantities
+                : dashboardSummary.statusQuantities
+            }
+            psa10CandidateCount={dashboardSummary.psa10CandidateCount}
+            standaloneShippingItemCount={dashboardSummary.standaloneShippingItemCount}
+            openShippingOrderCount={dashboardSummary.openShippingOrderCount}
+            shippedOrderCount={dashboardSummary.shippedOrderCount}
+            currentPage={currentPage}
+            pageSize={INVENTORY_PAGE_SIZE}
+            totalItems={inventoryCount}
+            totalPages={totalPages}
           />
         </>
       )}

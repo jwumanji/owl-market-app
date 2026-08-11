@@ -22,6 +22,14 @@ import {
   type ProviderSyncScope,
 } from "@/lib/provider-sync-state";
 import {
+  classifyProviderFailure,
+  clearProviderFailure,
+  providerFailureHttpStatus,
+  providerRetryDelaySeconds,
+  recordProviderFailure,
+  type ProviderFailureState,
+} from "@/lib/provider-failure";
+import {
   getMultiTcgRolloutConfig,
 } from "@/lib/multitcg/rollout";
 import {
@@ -56,7 +64,7 @@ interface DbSet {
   series: string | null;
 }
 
-interface CursorState {
+interface CursorState extends ProviderFailureState {
   nextIndex?: number;
   completedCycles?: number;
   totalSets?: number;
@@ -64,14 +72,27 @@ interface CursorState {
   lastSetCodes?: string[];
   lastUpdated?: number;
   lastError?: string | null;
+  lastWarnings?: number;
 }
 
 interface SyncSetResult {
   code: string;
   updated: number;
   errors: string[];
+  blockingErrors: string[];
+  warnings: string[];
+  status: "completed" | "partial" | "failed";
   shadowAttempted?: number;
   shadowObservationsWritten?: number;
+}
+
+interface CursorLease {
+  state: CursorState;
+  lockOwner: string | null;
+  locked: boolean;
+  row?: { locked_at?: string | null };
+  error?: Record<string, unknown>;
+  status?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -117,7 +138,107 @@ async function syncOnePiecePrices(request: Request) {
   const { game } = gameResult;
 
   if (!process.env.JUSTTCG_API_KEY) {
-    return NextResponse.json({ error: "JUSTTCG_API_KEY is not set" }, { status: 500 });
+    return NextResponse.json(
+      {
+        status: "blocked",
+        error: "JUSTTCG_API_KEY is not set",
+        failureKind: "credentials",
+        providerBlocked: true,
+      },
+      { status: 503 }
+    );
+  }
+
+  const setsParam = searchParams.get("sets");
+  const reset = searchParams.get("reset") === "1";
+  const scheduledCursor =
+    !setsParam &&
+    searchParams.get("_index") === null &&
+    (searchParams.get("cursor") === "1" ||
+      request.headers.get("authorization") === `Bearer ${cronSecret}`);
+
+  // Load local scope first, then acquire the durable cursor before the first
+  // provider request. This prevents discovery failures from racing a stale
+  // read/whole-row state write against another invocation's lock.
+  const { data: dbSets, error: setsErr } = await supabase
+    .from("sets")
+    .select("id, slug, code, name, series")
+    .eq("game_id", game.id)
+    .order("code");
+  if (setsErr) {
+    return NextResponse.json({ error: setsErr.message }, { status: 500 });
+  }
+  const allDbSets = (dbSets ?? []) as DbSet[];
+  const mappedDbSets = allDbSets.filter((set) => set.code && CODE_TO_SLUGS[set.code]?.length);
+  if (mappedDbSets.length === 0) {
+    return NextResponse.json({ error: "No JustTCG-mapped sets found." }, { status: 500 });
+  }
+
+  let preacquiredCursor: CursorLease | null = null;
+
+  if (scheduledCursor) {
+    const acquired = await acquireCursorForDiscovery(
+      supabase,
+      game.id,
+      PRICE_SYNC_STATE_KEY,
+      reset
+    );
+    if (acquired.error) {
+      return NextResponse.json(acquired.error, { status: acquired.status ?? 500 });
+    }
+    if (acquired.locked || !acquired.lockOwner) {
+      return NextResponse.json(
+        {
+          mode: "cursor",
+          status: "already_running",
+          message: "Current price sync is already running.",
+          lockedAt: acquired.row?.locked_at,
+        },
+        { status: 202 }
+      );
+    }
+    preacquiredCursor = acquired;
+
+    const retryAfterSeconds = reset
+      ? 0
+      : providerRetryDelaySeconds(acquired.state);
+    if (retryAfterSeconds > 0) {
+      const stateReleaseError = await releaseCursor(
+        supabase,
+        game.id,
+        PRICE_SYNC_STATE_KEY,
+        acquired.lockOwner,
+        acquired.state
+      );
+      if (stateReleaseError) {
+        return NextResponse.json(
+          {
+            mode: "cursor",
+            game: game.slug,
+            provider: "justtcg",
+            status: "state_release_failed",
+            error: stateReleaseError,
+            cursorDurable: false,
+          },
+          { status: 500 }
+        );
+      }
+      return NextResponse.json(
+        {
+          mode: "cursor",
+          game: game.slug,
+          provider: "justtcg",
+          status: "deferred",
+          reason: "provider_backoff",
+          failureKind: acquired.state.lastFailureKind ?? "unknown",
+          providerBlocked: acquired.state.providerBlocked === true,
+          retryNotBefore: acquired.state.retryNotBefore,
+          nextIndex: acquired.state.nextIndex ?? 0,
+          cursorDurable: true,
+        },
+        { status: 202, headers: { "retry-after": String(retryAfterSeconds) } }
+      );
+    }
   }
 
   let availableJustTcgSlugs: Set<string>;
@@ -126,37 +247,74 @@ async function syncOnePiecePrices(request: Request) {
     availableJustTcgSlugs = new Set(providerSets.map((set) => set.id).filter(Boolean));
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to load JustTCG sets.";
+    const failure = classifyProviderFailure(error);
+    let retryNotBefore: string | null = null;
+    let stateReleaseError: string | null = null;
+    if (preacquiredCursor?.lockOwner) {
+      const failedState = recordProviderFailure(
+        {
+          ...preacquiredCursor.state,
+          lastRunAt: new Date().toISOString(),
+          lastError: message,
+        },
+        failure
+      );
+      retryNotBefore = failedState.retryNotBefore;
+      stateReleaseError = await releaseCursor(
+        supabase,
+        game.id,
+        PRICE_SYNC_STATE_KEY,
+        preacquiredCursor.lockOwner,
+        failedState
+      );
+    }
     console.error("[cron:justtcg] set discovery failed", {
       game: game.slug,
-      error: message,
+      failureKind: failure.kind,
+      providerBlocked: failure.providerBlocked,
+      providerStatus: failure.status,
     });
     return NextResponse.json(
-      { error: message },
-      { status: 502 }
+      {
+        game: game.slug,
+        provider: "justtcg",
+        status: failure.providerBlocked ? "blocked" : "provider_error",
+        error: message,
+        failureKind: failure.kind,
+        providerBlocked: failure.providerBlocked,
+        providerStatus: failure.status,
+        retryNotBefore,
+        stateReleaseError,
+        cursorDurable: preacquiredCursor ? !stateReleaseError : null,
+      },
+      { status: stateReleaseError ? 500 : providerFailureHttpStatus(failure) }
     );
   }
-
-  // Fetch all sets from DB
-  const { data: dbSets, error: setsErr } = await supabase
-    .from("sets")
-    .select("id, slug, code, name, series")
-    .eq("game_id", game.id)
-    .order("code");
-
-  if (setsErr) {
-    return NextResponse.json({ error: setsErr.message }, { status: 500 });
-  }
-
-  const allDbSets = (dbSets ?? []) as DbSet[];
   const syncableSets = allDbSets.filter(
     (s) => s.code && CODE_TO_SLUGS[s.code]?.some((slug) => availableJustTcgSlugs.has(slug))
   );
   if (syncableSets.length === 0) {
-    return NextResponse.json({ error: "No JustTCG-mapped sets found." }, { status: 500 });
+    const message = "No provider-visible JustTCG-mapped sets found.";
+    const stateReleaseError = preacquiredCursor?.lockOwner
+      ? await releaseCursor(
+          supabase,
+          game.id,
+          PRICE_SYNC_STATE_KEY,
+          preacquiredCursor.lockOwner,
+          { ...preacquiredCursor.state, lastRunAt: new Date().toISOString(), lastError: message }
+        )
+      : null;
+    return NextResponse.json(
+      {
+        error: message,
+        stateReleaseError,
+        cursorDurable: preacquiredCursor ? !stateReleaseError : null,
+      },
+      { status: 500 }
+    );
   }
 
   // If no sets param, return available sets (useful for chaining)
-  const setsParam = searchParams.get("sets");
   const allowCatalogMutations = searchParams.get("allowCatalogMutations") === "1";
   if (!setsParam) {
     const indexParam = searchParams.get("_index");
@@ -187,10 +345,11 @@ async function syncOnePiecePrices(request: Request) {
           1,
           CURSOR_SETS_PER_INVOCATION
         ),
-        searchParams.get("reset") === "1",
+        reset,
         availableJustTcgSlugs,
         allowCatalogMutations,
-        rollout.dualWriteEnabled
+        rollout.dualWriteEnabled,
+        preacquiredCursor
       );
     }
 
@@ -207,6 +366,12 @@ async function syncOnePiecePrices(request: Request) {
   const setsToSync = allDbSets.filter(
     (s) => s.code && allowedCodes.includes(s.code)
   );
+  if (setsToSync.length === 0) {
+    return NextResponse.json(
+      { error: "No requested One Piece sets were found.", requested: allowedCodes },
+      { status: 404 }
+    );
+  }
 
   const client = new JustTCG();
   const results: SyncSetResult[] = [];
@@ -232,17 +397,40 @@ async function syncOnePiecePrices(request: Request) {
 
   const totalUpdated = results.reduce((sum, r) => sum + r.updated, 0);
   const totalErrors = results.reduce((sum, r) => sum + r.errors.length, 0);
-  const summaries = await tryRefreshPublicSummaries(supabase, game.id);
+  const blockingErrors = results.reduce((sum, r) => sum + r.blockingErrors.length, 0);
+  const warnings = results.reduce((sum, r) => sum + r.warnings.length, 0);
+  const summaries = blockingErrors === 0
+    ? await tryRefreshPublicSummaries(supabase, game.id)
+    : { refreshed: false, deferred: true };
 
-  return NextResponse.json({
-    game: game.slug,
-    provider: "justtcg",
-    synced: totalUpdated,
-    errors: totalErrors,
-    multitcg: rollout,
-    summaries,
-    sets: results,
-  });
+  const firstBlockingError = results.flatMap((result) => result.blockingErrors)[0];
+  const failure = firstBlockingError && isJustTcgProviderFailureMessage(firstBlockingError)
+    ? classifyProviderFailure(firstBlockingError)
+    : null;
+  return NextResponse.json(
+    {
+      game: game.slug,
+      provider: "justtcg",
+      status: blockingErrors > 0 ? "failed" : warnings > 0 ? "partial" : "completed",
+      synced: totalUpdated,
+      errors: totalErrors,
+      blockingErrors,
+      warnings,
+      failureKind: failure?.kind ?? (blockingErrors > 0 ? "internal" : null),
+      multitcg: rollout,
+      summaries,
+      sets: results,
+    },
+    {
+      status: failure
+        ? providerFailureHttpStatus(failure)
+        : blockingErrors > 0
+          ? 500
+        : warnings > 0
+          ? 207
+          : 200,
+    }
+  );
 }
 
 async function syncByCursor(
@@ -256,15 +444,16 @@ async function syncByCursor(
   reset: boolean,
   availableSlugs: ReadonlySet<string>,
   allowCatalogMutations = false,
-  dualWriteEnabled = false
+  dualWriteEnabled = false,
+  cursorLease: CursorLease | null = null
 ) {
-  const cursor = await acquireCursor(
-    supabase,
-    gameId,
-    PRICE_SYNC_STATE_KEY,
-    syncableSets.length,
-    reset
-  );
+  const cursor = cursorLease ?? await acquireCursor(
+      supabase,
+      gameId,
+      PRICE_SYNC_STATE_KEY,
+      syncableSets.length,
+      reset
+    );
   if (cursor.error) {
     return NextResponse.json(cursor.error, { status: cursor.status ?? 500 });
   }
@@ -276,7 +465,12 @@ async function syncByCursor(
     });
   }
 
-  const startIndex = normalizeIndex(cursor.state.nextIndex ?? 0, syncableSets.length);
+  const cursorState: CursorState = {
+    ...cursor.state,
+    nextIndex: normalizeIndex(cursor.state.nextIndex ?? 0, syncableSets.length),
+    totalSets: syncableSets.length,
+  };
+  const startIndex = cursorState.nextIndex ?? 0;
   const setsToSync = pickSets(syncableSets, startIndex, maxSets);
   const results: SyncSetResult[] = [];
   let processedForCursor = 0;
@@ -295,8 +489,8 @@ async function syncByCursor(
         dualWriteEnabled,
       });
       results.push(result);
-      if (result.errors.length > 0) {
-        fatalError = `Set ${result.code} completed with ${result.errors.length} error(s)`;
+      if (result.blockingErrors.length > 0) {
+        fatalError = result.blockingErrors[0] ?? `Set ${result.code} did not complete`;
         break;
       }
       processedForCursor++;
@@ -305,18 +499,33 @@ async function syncByCursor(
     fatalError = error instanceof Error ? error.message : String(error);
   }
 
+  const nextState = advanceState(
+    cursorState,
+    syncableSets.length,
+    startIndex,
+    processedForCursor,
+    results,
+    fatalError
+  );
+  let releaseError: string | null = null;
   if (cursor.lockOwner) {
-    await releaseCursor(
+    releaseError = await releaseCursor(
       supabase,
       gameId,
       PRICE_SYNC_STATE_KEY,
       cursor.lockOwner,
-      advanceState(cursor.state, syncableSets.length, startIndex, processedForCursor, results, fatalError)
+      nextState
     );
+    if (releaseError && !fatalError) fatalError = `sync cursor release: ${releaseError}`;
   }
 
   const synced = results.reduce((sum, result) => sum + result.updated, 0);
   const errorCount = results.reduce((sum, result) => sum + result.errors.length, 0);
+  const blockingErrorCount = results.reduce(
+    (sum, result) => sum + result.blockingErrors.length,
+    0
+  );
+  const warningCount = results.reduce((sum, result) => sum + result.warnings.length, 0);
   const completedCycle = startIndex + processedForCursor >= syncableSets.length;
   const summaries = completedCycle && !fatalError
     ? await tryRefreshPublicSummaries(supabase, gameId)
@@ -328,8 +537,15 @@ async function syncByCursor(
       startIndex,
       setCode: results.at(-1)?.code ?? null,
       errors: errorCount,
+      failureKind: isJustTcgProviderFailureMessage(fatalError)
+        ? classifyProviderFailure(fatalError).kind
+        : "internal",
     });
   }
+
+  const failure = fatalError && isJustTcgProviderFailureMessage(fatalError)
+    ? classifyProviderFailure(fatalError)
+    : null;
 
   return NextResponse.json(
     {
@@ -338,17 +554,39 @@ async function syncByCursor(
       provider: "justtcg",
       maxSets,
       startIndex,
+      status: fatalError ? "failed" : warningCount > 0 ? "partial" : "completed",
       processedSets: processedForCursor,
       synced,
       errors: errorCount,
+      blockingErrors: blockingErrorCount,
+      warnings: warningCount,
       multitcg: { dualWriteEnabled },
       error: fatalError,
-      nextIndex: normalizeIndex(startIndex + processedForCursor, syncableSets.length),
-      nextSet: syncableSets[normalizeIndex(startIndex + processedForCursor, syncableSets.length)]?.code ?? null,
+      failureKind: failure?.kind ?? (fatalError ? "internal" : null),
+      providerBlocked: failure?.providerBlocked ?? false,
+      retryNotBefore: nextState.retryNotBefore ?? null,
+      releaseError,
+      cursorDurable: !releaseError,
+      nextIndex: releaseError
+        ? null
+        : normalizeIndex(startIndex + processedForCursor, syncableSets.length),
+      nextSet: releaseError
+        ? null
+        : syncableSets[normalizeIndex(startIndex + processedForCursor, syncableSets.length)]?.code ?? null,
       summaries,
       sets: results,
     },
-    { status: fatalError ? 500 : 200 }
+    {
+      status: failure
+        ? releaseError
+          ? 500
+          : providerFailureHttpStatus(failure)
+        : fatalError
+          ? 500
+        : warningCount > 0
+          ? 207
+          : 200,
+    }
   );
 }
 
@@ -400,13 +638,15 @@ async function syncByIndex(
     dualWriteEnabled,
   });
 
-  // Trigger next set in the chain (fire-and-forget)
+  // Trigger the next set only after the current set durably completed. Row-
+  // level/history warnings are reported as partial but do not strand a cursor.
+  const failed = result.blockingErrors.length > 0;
   const nextIndex = index + 1;
-  const summaries = nextIndex >= syncableSets.length
+  const summaries = !failed && nextIndex >= syncableSets.length
     ? await tryRefreshPublicSummaries(supabase, game.id)
     : { refreshed: false, deferred: true };
 
-  if (nextIndex < syncableSets.length) {
+  if (!failed && nextIndex < syncableSets.length) {
     const baseUrl = new URL(request.url);
     baseUrl.searchParams.set("_index", String(nextIndex));
 
@@ -418,15 +658,34 @@ async function syncByIndex(
     });
   }
 
-  return NextResponse.json({
-    game: game.slug,
-    provider: "justtcg",
-    multitcg: { dualWriteEnabled },
-    current: `${index + 1}/${syncableSets.length}`,
-    ...result,
-    summaries,
-    next: nextIndex < syncableSets.length ? syncableSets[nextIndex]?.code : null,
-  });
+  const failure = failed && isJustTcgProviderFailureMessage(result.blockingErrors[0])
+    ? classifyProviderFailure(result.blockingErrors[0])
+    : null;
+  return NextResponse.json(
+    {
+      game: game.slug,
+      provider: "justtcg",
+      multitcg: { dualWriteEnabled },
+      current: `${index + 1}/${syncableSets.length}`,
+      ...result,
+      failureKind: failure?.kind ?? (failed ? "internal" : null),
+      summaries,
+      next: failed
+        ? dbSet.code
+        : nextIndex < syncableSets.length
+          ? syncableSets[nextIndex]?.code
+          : null,
+    },
+    {
+      status: failure
+        ? providerFailureHttpStatus(failure)
+        : failed
+          ? 500
+        : result.warnings.length > 0
+          ? 207
+          : 200,
+    }
+  );
 }
 
 function buildPrefixToSetId(dbSets: Pick<DbSet, "id" | "code">[]): Record<string, string> {
@@ -444,14 +703,7 @@ async function acquireCursor(
   key: string,
   totalSets: number,
   reset: boolean
-): Promise<{
-  state: CursorState;
-  lockOwner: string | null;
-  locked: boolean;
-  row?: { locked_at?: string | null };
-  error?: Record<string, unknown>;
-  status?: number;
-}> {
+): Promise<CursorLease> {
   return acquireProviderSyncState<CursorState>({
     supabase,
     scope: justTcgCurrentPriceScope(gameId, key),
@@ -474,7 +726,7 @@ async function releaseCursor(
   lockOwner: string,
   state: CursorState
 ) {
-  await releaseProviderSyncState({
+  return releaseProviderSyncState({
     supabase,
     scope: justTcgCurrentPriceScope(gameId, key),
     lockOwner,
@@ -502,7 +754,7 @@ function advanceState(
 ): CursorState {
   const nextRaw = startIndex + processed;
   const completedCycles = (state.completedCycles ?? 0) + Math.floor(nextRaw / totalSets);
-  return {
+  const nextState: CursorState = {
     ...state,
     nextIndex: normalizeIndex(nextRaw, totalSets),
     completedCycles,
@@ -511,13 +763,45 @@ function advanceState(
     lastSetCodes: results.map((result) => result.code),
     lastUpdated: results.reduce((sum, result) => sum + result.updated, 0),
     lastError: error,
+    lastWarnings: results.reduce((sum, result) => sum + result.warnings.length, 0),
   };
+  return error && isJustTcgProviderFailureMessage(error)
+    ? recordProviderFailure(nextState, classifyProviderFailure(error))
+    : clearProviderFailure(nextState);
+}
+
+async function acquireCursorForDiscovery(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabase: any,
+  gameId: string,
+  key: string,
+  reset: boolean
+): Promise<CursorLease> {
+  return acquireProviderSyncState<CursorState>({
+    supabase,
+    scope: justTcgCurrentPriceScope(gameId, key),
+    lockTtlMs: LOCK_TTL_MS,
+    reset,
+    resetState: () => ({ nextIndex: 0, completedCycles: 0, totalSets: 0 }),
+    // Provider discovery determines the current set count. Preserve the
+    // existing cursor verbatim until that count is known.
+    normalizeState: (state) => state,
+  });
 }
 
 function clampInt(value: string | null, fallback: number, min: number, max: number) {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(parsed)));
+}
+
+function isJustTcgProviderFailureMessage(message: string): boolean {
+  return (
+    message.startsWith("Set fetch failed") ||
+    /justtcg\s+\d{3}|api[_ ]key|unauthorized|forbidden|daily[_ ]limit|request[_ ]limit|rate[_ -]?limit|fetch failed|econn|timed? ?out|network/i.test(
+      message
+    )
+  );
 }
 
 function normalizeIndex(index: number, total: number) {
@@ -709,10 +993,18 @@ async function syncOneSet(
     : configuredSlugs;
 
   if (!justTcgSlugs || justTcgSlugs.length === 0) {
-    return { code: setCode, updated: 0, errors: ["No JustTCG slug mapping"] };
+    return {
+      code: setCode,
+      updated: 0,
+      errors: ["No JustTCG slug mapping"],
+      blockingErrors: ["No JustTCG slug mapping"],
+      warnings: [],
+      status: "failed",
+    };
   }
 
   const setErrors: string[] = [];
+  const blockingErrors: string[] = [];
   let updatedCount = 0;
   let shadowAttempted = 0;
   let shadowObservationsWritten = 0;
@@ -931,7 +1223,11 @@ async function syncOneSet(
         const { error: upErr } = await supabase
           .from("price_stats")
           .upsert(dedupedPrices, { onConflict: PRICE_STATS_UPSERT_CONFLICT });
-        if (upErr) setErrors.push(`price_stats batch: ${upErr.message}`);
+        if (upErr) {
+          const message = `price_stats batch: ${upErr.message}`;
+          setErrors.push(message);
+          blockingErrors.push(message);
+        }
         else updatedCount += dedupedPrices.length;
       }
 
@@ -983,16 +1279,24 @@ async function syncOneSet(
       offset += limit;
     }
   } catch (err) {
-    setErrors.push(
-      `Set fetch failed (${justTcgSlug}): ${err instanceof Error ? err.message : String(err)}`
-    );
+    const message =
+      `Set fetch failed (${justTcgSlug}): ${err instanceof Error ? err.message : String(err)}`;
+    setErrors.push(message);
+    blockingErrors.push(message);
+    break;
   }
   } // end slug loop
+
+  const blocking = new Set(blockingErrors);
+  const warnings = setErrors.filter((error) => !blocking.has(error));
 
   return {
     code: setCode,
     updated: updatedCount,
     errors: setErrors,
+    blockingErrors,
+    warnings,
+    status: blockingErrors.length > 0 ? "failed" : warnings.length > 0 ? "partial" : "completed",
     shadowAttempted,
     shadowObservationsWritten,
   };

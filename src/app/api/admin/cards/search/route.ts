@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getCurrentAdminUser } from "@/lib/admin-user";
 import { normalizeMarketAlias } from "@/lib/card-market-names";
-import { findCardAliasMatches, loadCardMatchAliases } from "@/lib/card-match-aliases";
+import { findCardAliasMatches, searchCardMatchAliases } from "@/lib/card-match-aliases";
 import {
   PRIVATE_CUSTOM_CARD_SELECT,
   isMissingPrivateCustomCardsError,
@@ -111,29 +111,42 @@ export async function GET(request: Request) {
     return NextResponse.json([]);
   }
 
+  const tokens = searchTokens(query);
+  const queryTerms = tokens.length > 0
+    ? tokens
+    : normalizeSearchText(query).split(/\s+/).filter(Boolean).slice(0, 8);
+  const marketAliasQuery = normalizeMarketAlias(query);
+  if (queryTerms.length === 0 && marketAliasQuery.length < 2) {
+    return NextResponse.json([]);
+  }
+
   const supabase = createServiceClient();
-  const gameResult = await resolveGameScope(supabase, gameParamFromRequest(request));
+  const [gameResult, currentUser] = await Promise.all([
+    resolveGameScope(supabase, gameParamFromRequest(request)),
+    getCurrentAdminUser(),
+  ]);
 
   if (gameResult.error) {
     return NextResponse.json({ error: gameResult.error.message }, { status: gameResult.error.status });
   }
   const { game } = gameResult;
-  const currentUser = await getCurrentAdminUser();
-  const tokens = searchTokens(query);
   const candidates = new Map<string, CardSearchRow>();
   const aliasBoosts = new Map<string, number>();
-  const aliasResult = await loadCardMatchAliases(supabase, game.id);
-  const aliasMatches = findCardAliasMatches({ rawName: query, sourceType: "psa_import" }, aliasResult.aliases, 60).slice(0, 12);
-  const aliasCardIds = Array.from(new Set(aliasMatches.map(({ alias }) => alias.card_id)));
-  const marketAliasQuery = normalizeMarketAlias(query);
+  const aliasInput = { rawName: query, sourceType: "psa_import" as const };
+  const termSearchPromise = marketAliasQuery.length >= 2
+    ? supabase.rpc("search_card_ids_by_terms", {
+        p_game_id: game.id,
+        p_query: query,
+        p_limit: 100,
+      })
+    : Promise.resolve({ data: [], error: null });
+  const [aliasResult, termSearchResult] = await Promise.all([
+    searchCardMatchAliases(supabase, aliasInput, game.id),
+    termSearchPromise,
+  ]);
+  const aliasMatches = findCardAliasMatches(aliasInput, aliasResult.aliases, 60).slice(0, 12);
   let marketSearchMatches: Array<{ card_id: string; match_rank: number }> = [];
   if (marketAliasQuery.length >= 2) {
-    const termSearchResult = await supabase.rpc("search_card_ids_by_terms", {
-      p_game_id: game.id,
-      p_query: query,
-      p_limit: 100,
-    });
-
     if (!termSearchResult.error) {
       marketSearchMatches = (termSearchResult.data ?? []) as Array<{ card_id: string; match_rank: number }>;
     } else {
@@ -154,113 +167,101 @@ export async function GET(request: Request) {
     }
   }
 
-  const marketAliasCardIds = Array.from(new Set(marketSearchMatches.map((row) => row.card_id)));
-  if (marketAliasCardIds.length > 0) {
-    const { data, error } = await supabase
+  for (const match of marketSearchMatches) {
+    aliasBoosts.set(match.card_id, Math.max(aliasBoosts.get(match.card_id) ?? 0, match.match_rank));
+  }
+  for (const match of aliasMatches) {
+    aliasBoosts.set(match.alias.card_id, Math.max(aliasBoosts.get(match.alias.card_id) ?? 0, match.score + 120));
+  }
+
+  const boostedCardIds = Array.from(aliasBoosts.keys());
+  const boostedCardsPromise = boostedCardIds.length > 0
+    ? supabase
       .from("cards")
       .select(SEARCH_SELECT)
       .eq("game_id", game.id)
-      .in("id", marketAliasCardIds);
-
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    for (const card of (data ?? []) as unknown as CardSearchRow[]) {
-      const catalogCard = { ...card, source: "catalog" as const };
-      candidates.set(searchKey(catalogCard), catalogCard);
-      const matchRank = marketSearchMatches.find((match) => match.card_id === catalogCard.id)?.match_rank ?? 240;
-      aliasBoosts.set(catalogCard.id, Math.max(aliasBoosts.get(catalogCard.id) ?? 0, matchRank));
-    }
-  }
-
-  if (aliasCardIds.length > 0) {
-    const { data, error } = await supabase
+      .in("id", boostedCardIds)
+    : Promise.resolve({ data: [], error: null });
+  const directCardsPromise = supabase
       .from("cards")
       .select(SEARCH_SELECT)
       .eq("game_id", game.id)
-      .in("id", aliasCardIds);
-
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
-    }
-
-    for (const card of (data ?? []) as unknown as CardSearchRow[]) {
-      const catalogCard = { ...card, source: "catalog" as const };
-      candidates.set(searchKey(catalogCard), catalogCard);
-    }
-
-    for (const match of aliasMatches) {
-      aliasBoosts.set(match.alias.card_id, Math.max(aliasBoosts.get(match.alias.card_id) ?? 0, match.score + 120));
-    }
-  }
-
-  for (const token of tokens.length > 0 ? tokens : [query]) {
-    const { data, error } = await supabase
-      .from("cards")
-      .select(SEARCH_SELECT)
-      .eq("game_id", game.id)
-      .or(`market_name.ilike.%${token}%,name.ilike.%${token}%,card_number.ilike.%${token}%`)
-      .limit(60);
-
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
-    }
-
-    for (const card of (data ?? []) as unknown as CardSearchRow[]) {
-      const catalogCard = { ...card, source: "catalog" as const };
-      candidates.set(searchKey(catalogCard), catalogCard);
-    }
-  }
-
-  for (const token of tokens) {
-    const { data: sets, error: setsError } = await supabase
+      .or(queryTerms.flatMap((token) => [
+        `market_name.ilike.%${token}%`,
+        `name.ilike.%${token}%`,
+        `card_number.ilike.%${token}%`,
+      ]).join(","))
+      .limit(160);
+  const setsPromise = tokens.length > 0
+    ? supabase
       .from("sets")
       .select("id")
       .eq("game_id", game.id)
-      .or(`name.ilike.%${token}%,code.ilike.%${token}%`)
-      .limit(20);
-
-    if (setsError) {
-      return NextResponse.json({ error: setsError.message }, { status: 500 });
-    }
-
-    const setIds = (sets ?? []).map((set) => set.id).filter(Boolean);
-    if (setIds.length === 0) continue;
-
-    const { data, error } = await supabase
-      .from("cards")
-      .select(SEARCH_SELECT)
-      .eq("game_id", game.id)
-      .in("set_id", setIds)
-      .limit(80);
-
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
-    }
-
-    for (const card of (data ?? []) as unknown as CardSearchRow[]) {
-      const catalogCard = { ...card, source: "catalog" as const };
-      candidates.set(searchKey(catalogCard), catalogCard);
-    }
-  }
-
-  if (currentUser) {
-    for (const token of tokens.length > 0 ? tokens : [query]) {
-      const { data, error } = await supabase
+      .or(tokens.flatMap((token) => [
+        `name.ilike.%${token}%`,
+        `code.ilike.%${token}%`,
+      ]).join(","))
+      .limit(50)
+    : Promise.resolve({ data: [], error: null });
+  const customCardsPromise = currentUser
+    ? supabase
         .from("custom_cards")
         .select(PRIVATE_CUSTOM_CARD_SELECT)
         .eq("user_id", currentUser.id)
         .eq("game_id", game.id)
-        .or(`name.ilike.%${token}%,card_number.ilike.%${token}%,set_code.ilike.%${token}%`)
-        .limit(60);
+        .or(queryTerms.flatMap((token) => [
+          `name.ilike.%${token}%`,
+          `card_number.ilike.%${token}%`,
+          `set_code.ilike.%${token}%`,
+        ]).join(","))
+        .limit(100)
+    : Promise.resolve({ data: [], error: null });
 
-      if (error) {
-        if (isMissingPrivateCustomCardsError(error)) break;
-        return NextResponse.json({ error: error.message }, { status: 500 });
-      }
+  const [boostedCardsResult, directCardsResult, setsResult, customCardsResult] = await Promise.all([
+    boostedCardsPromise,
+    directCardsPromise,
+    setsPromise,
+    customCardsPromise,
+  ]);
 
-      for (const card of (data ?? []) as unknown as PrivateCustomCardRow[]) {
-        const customCard = customCardToSearchRow(card);
-        candidates.set(searchKey(customCard), customCard);
-      }
+  for (const result of [boostedCardsResult, directCardsResult]) {
+    if (result.error) {
+      return NextResponse.json({ error: result.error.message }, { status: 500 });
+    }
+    for (const card of (result.data ?? []) as unknown as CardSearchRow[]) {
+      const catalogCard = { ...card, source: "catalog" as const };
+      candidates.set(searchKey(catalogCard), catalogCard);
+    }
+  }
+
+  if (setsResult.error) {
+    return NextResponse.json({ error: setsResult.error.message }, { status: 500 });
+  }
+  const setIds = (setsResult.data ?? []).map((set) => set.id).filter(Boolean);
+  if (setIds.length > 0) {
+    const setCardsResult = await supabase
+      .from("cards")
+      .select(SEARCH_SELECT)
+      .eq("game_id", game.id)
+      .in("set_id", setIds)
+      .limit(120);
+
+    if (setCardsResult.error) {
+      return NextResponse.json({ error: setCardsResult.error.message }, { status: 500 });
+    }
+    for (const card of (setCardsResult.data ?? []) as unknown as CardSearchRow[]) {
+      const catalogCard = { ...card, source: "catalog" as const };
+      candidates.set(searchKey(catalogCard), catalogCard);
+    }
+  }
+
+  if (customCardsResult.error && !isMissingPrivateCustomCardsError(customCardsResult.error)) {
+    return NextResponse.json({ error: customCardsResult.error.message }, { status: 500 });
+  }
+  if (!customCardsResult.error) {
+    for (const card of (customCardsResult.data ?? []) as unknown as PrivateCustomCardRow[]) {
+      const customCard = customCardToSearchRow(card);
+      candidates.set(searchKey(customCard), customCard);
     }
   }
 

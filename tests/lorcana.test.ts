@@ -370,7 +370,9 @@ test("Lorcana franchises and promos resolve to filtered catalog views", () => {
   );
 
   assert.match(franchisePage, /\?franchise=/);
-  assert.match(promoPage, /\?variant=PROMO/);
+  assert.match(promoPage, /GameCatalogPage/);
+  assert.match(promoPage, /variant:\s*"PROMO"/);
+  assert.doesNotMatch(promoPage, /redirect\(/);
   assert.match(catalogPage, /\.eq\("attribute", selectedFranchise\)/);
 });
 

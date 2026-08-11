@@ -184,12 +184,33 @@ test("history groups front and back rows and filters by search plus combined cei
       from(bucket: string) {
         assert.equal(bucket, "centering-images");
         return {
-          createSignedUrl(storagePath: string, expiresIn: number) {
+          createSignedUrls(storagePaths: string[], expiresIn: number) {
             assert.equal(expiresIn, 3600);
-            return Promise.resolve({ data: { signedUrl: `signed:${storagePath}` }, error: null });
+            return Promise.resolve({
+              data: storagePaths.map((storagePath) => ({
+                path: storagePath,
+                signedUrl: `signed:${storagePath}`,
+              })),
+              error: null,
+            });
           },
         };
       },
+    },
+    rpc(name: string, params: Record<string, unknown>) {
+      assert.equal(name, "get_admin_centering_history_sessions");
+      assert.equal(params.p_search, "luffy");
+      assert.equal(params.p_ceiling, 60);
+      assert.equal(params.p_limit, 50);
+      assert.equal(params.p_offset, 0);
+      return Promise.resolve({
+        data: [{
+          session_id: "11111111-1111-4111-8111-111111111111",
+          created_at: "2026-05-18T10:01:00.000Z",
+          total_count: 1,
+        }],
+        error: null,
+      });
     },
     from(table: string) {
       assert.equal(table, "centering_measurements");
@@ -201,8 +222,17 @@ test("history groups front and back rows and filters by search plus combined cei
           nullFilters.push({ column, value });
           return query;
         },
+        or(_filters: string) {
+          return query;
+        },
         order(_column: string, _options: { ascending: boolean }) {
-          return Promise.resolve({ data: rows, error: null });
+          return query;
+        },
+        then<TResult1 = { data: MeasurementRow[]; error: null }, TResult2 = never>(
+          onfulfilled?: ((value: { data: MeasurementRow[]; error: null }) => TResult1 | PromiseLike<TResult1>) | null,
+          onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
+        ) {
+          return Promise.resolve({ data: rows.slice(0, 2), error: null }).then(onfulfilled, onrejected);
         },
       };
       return query;
@@ -215,9 +245,14 @@ test("history groups front and back rows and filters by search plus combined cei
         return supabase;
       },
     },
+    "@/lib/supabase-rpc-errors": {
+      isMissingPostgrestRpcError() {
+        return false;
+      },
+    },
   }) as { GET: (request: Request) => Promise<Response> };
 
-  const response = await route.GET(new Request("http://localhost/api/centering/history?search=luffy&ceiling=9"));
+  const response = await route.GET(new Request("http://localhost/api/centering/history?search=luffy&ceiling=60"));
   const body = await response.json();
 
   assert.equal(response.status, 200);

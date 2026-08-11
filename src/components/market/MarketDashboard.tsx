@@ -526,19 +526,19 @@ function TrendingSection({ data, gameRouteSlug }: { data: DashboardData; gameRou
   );
 }
 
-function CardImage({ card, eager = false }: { card: DashboardCard; eager?: boolean }) {
+function CardImage({ card }: { card: DashboardCard }) {
   return (
     <div className="qd-market-image tall">
       <MarketCardImage
         alt={cardDisplayName(card)}
         className="qd-image"
         fallbackTimeoutMs={0}
-        fetchPriority={eager ? "high" : "low"}
+        fetchPriority="low"
         height={420}
         imageUrl={card.image_url}
         imageUrlPreview={card.image_url_preview}
         imageUrlSmall={card.image_url_small}
-        loading={eager ? "eager" : "lazy"}
+        loading="lazy"
         sourceSize="display"
         width={300}
       />
@@ -571,7 +571,7 @@ function TopCardsSection({ data, gameRouteSlug }: { data: DashboardData; gameRou
               <span className="qd-rank">#{index + 1}</span>
               <span className="qd-card-name">{cardDisplayName(card)}</span>
             </div>
-            <CardImage card={card} eager={index < 2} />
+            <CardImage card={card} />
             <div className="qd-card-id">
               {cardOfficialIdentity(card) ? <span className="qd-card-official">{card.name}</span> : null}
               <span>{card.card_number ?? card.set_code ?? "—"}</span>
@@ -817,12 +817,12 @@ function RaritySection({ data, gameRouteSlug }: { data: DashboardData; gameRoute
                 alt={item.top_card_name ?? `${item.name} top card`}
                 className="qd-image"
                 fallbackTimeoutMs={0}
-                fetchPriority={index < 2 ? "high" : "low"}
+                fetchPriority="low"
                 height={180}
                 imageUrl={item.image_url}
                 imageUrlPreview={item.image_url_preview}
                 imageUrlSmall={item.image_url_small}
-                loading={index < 2 ? "eager" : "lazy"}
+                loading="lazy"
                 sourceSize="display"
                 width={128}
               />

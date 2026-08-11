@@ -31,11 +31,27 @@ const tabsJavaScript = ts.transpileModule(tabsSource, {
   },
 }).outputText;
 
+const shellPath = path.resolve("src/app/admin/inventory/InventoryShell.tsx");
+const shellSource = fs.readFileSync(shellPath, "utf8");
+const shellJavaScript = ts.transpileModule(shellSource, {
+  compilerOptions: {
+    esModuleInterop: true,
+    jsx: ts.JsxEmit.ReactJSX,
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+  },
+}).outputText;
+
 type CenteringCeiling = "PSA_10" | "PSA_9" | "PSA_8" | "PSA_7" | "BELOW_PSA_7";
 
 type InventoryShellProps = {
   items: Array<{ id: string; centering_ceiling?: CenteringCeiling | null }>;
   initialPsa10CandidatesOnly?: boolean;
+  statusQuantities?: Record<string, number>;
+  psa10CandidateCount?: number;
+  standaloneShippingItemCount?: number;
+  currentPage?: number;
+  totalPages?: number;
 };
 
 type QueryCall = {
@@ -89,59 +105,85 @@ function cardForInventoryItem(row: ReturnType<typeof inventoryItem>) {
   };
 }
 
-function makeThenableQuery<T>(resultFactory: () => { data: T[]; error: null }) {
+function makeThenableQuery<T>(
+  resultFactory: (range: { from: number; to: number } | null) => { data: T[]; error: null; count?: number }
+) {
+  let requestedRange: { from: number; to: number } | null = null;
   const query = {
-    select(_columns: string) {
+    select(columns: string, options?: { count?: string; head?: boolean }) {
+      void columns;
+      void options;
       return query;
     },
-    eq(_column: string, _value: string) {
+    eq(column: string, value: string) {
+      void column;
+      void value;
       return query;
     },
-    in(_column: string, _values: string[]) {
+    in(column: string, values: string[]) {
+      void column;
+      void values;
       return query;
     },
-    order(_column: string, _options?: { ascending?: boolean }) {
+    order(column: string, options?: { ascending?: boolean }) {
+      void column;
+      void options;
       return query;
     },
-    then<TResult1 = { data: T[]; error: null }, TResult2 = never>(
-      onfulfilled?: ((value: { data: T[]; error: null }) => TResult1 | PromiseLike<TResult1>) | null,
+    range(from: number, to: number) {
+      requestedRange = { from, to };
+      return query;
+    },
+    then<TResult1 = { data: T[]; error: null; count?: number }, TResult2 = never>(
+      onfulfilled?: ((value: { data: T[]; error: null; count?: number }) => TResult1 | PromiseLike<TResult1>) | null,
       onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
     ) {
-      return Promise.resolve(resultFactory()).then(onfulfilled, onrejected);
+      return Promise.resolve(resultFactory(requestedRange)).then(onfulfilled, onrejected);
     },
   };
 
   return query;
 }
 
-function loadPage(rows = [
-  inventoryItem("psa10", "PSA_10"),
-  inventoryItem("psa9", "PSA_9"),
-  inventoryItem("unmeasured", null),
-]) {
+function loadPage(
+  rows = [
+    inventoryItem("psa10", "PSA_10"),
+    inventoryItem("psa9", "PSA_9"),
+    inventoryItem("unmeasured", null),
+  ],
+  options: { dashboardRpcMissing?: boolean; responseCap?: number } = {}
+) {
   const calls: QueryCall[] = [];
   const shellProps: InventoryShellProps[] = [];
+  const redirects: string[] = [];
   const cards = new Map(rows.map((row) => [row.card_id, cardForInventoryItem(row)]));
 
   const supabase = {
     from(table: string) {
       if (table === "inventory_items") {
         const filters: QueryCall[] = [];
-        const query = makeThenableQuery(() => {
+        const query = makeThenableQuery((range) => {
           const hasPsa10Filter = filters.some(
             (call) => call.column === "inventory_centering_latest.psa_ceiling" && call.value === "PSA_10"
           );
+          const statusFilter = filters.find((call) => call.column === "status")?.value;
+          const filteredRows = rows
+            .filter((row) => !hasPsa10Filter || row.inventory_centering_latest[0]?.psa_ceiling === "PSA_10")
+            .filter((row) => !statusFilter || row.status === statusFilter);
+          const rangeEnd = range
+            ? Math.min(range.to + 1, range.from + (options.responseCap ?? Number.POSITIVE_INFINITY))
+            : filteredRows.length;
           return {
-            data: hasPsa10Filter
-              ? rows.filter((row) => row.inventory_centering_latest[0]?.psa_ceiling === "PSA_10")
-              : rows,
+            data: range ? filteredRows.slice(range.from, rangeEnd) : filteredRows,
             error: null,
+            count: filteredRows.length,
           };
         });
 
         return {
           ...query,
-          select(columns: string) {
+          select(columns: string, options?: { count?: string; head?: boolean }) {
+            void options;
             calls.push({ table, columns });
             return this;
           },
@@ -175,7 +217,41 @@ function loadPage(rows = [
         };
       }
 
+      if (table === "customer_orders" || table === "customer_order_items") {
+        return makeThenableQuery(() => ({ data: [], error: null, count: 0 }));
+      }
+
       throw new Error(`Unexpected table ${table}`);
+    },
+    rpc(name: string) {
+      assert.equal(name, "get_inventory_dashboard_summary");
+      if (options.dashboardRpcMissing) {
+        return Promise.resolve({
+          data: null,
+          error: {
+            code: "PGRST202",
+            message: "Could not find the function get_inventory_dashboard_summary in the schema cache",
+          },
+        });
+      }
+      return Promise.resolve({
+        data: ["new", "grading", "sale", "ship", "sold"].map((status) => {
+          const statusRows = rows.filter((row) => row.status === status);
+          const psa10Rows = statusRows.filter(
+            (row) => row.inventory_centering_latest[0]?.psa_ceiling === "PSA_10"
+          );
+          return {
+            status,
+            total_quantity: statusRows.reduce((sum, row) => sum + row.quantity, 0),
+            psa10_quantity: psa10Rows.reduce((sum, row) => sum + row.quantity, 0),
+            psa10_item_count: psa10Rows.length,
+            standalone_shipping_item_count: status === "ship" ? statusRows.length : 0,
+            open_shipping_order_count: 0,
+            shipped_order_count: 0,
+          };
+        }),
+        error: null,
+      });
     },
   };
 
@@ -252,6 +328,17 @@ function loadPage(rows = [
         return supabase;
       },
     },
+    "@/lib/supabase-rpc-errors": {
+      isMissingPostgrestRpcError(error: { code?: string } | null) {
+        return error?.code === "PGRST202";
+      },
+    },
+    "next/navigation": {
+      redirect(href: string) {
+        redirects.push(href);
+        throw new Error(`NEXT_REDIRECT:${href}`);
+      },
+    },
   };
 
   function localRequire(specifier: string) {
@@ -265,7 +352,7 @@ function loadPage(rows = [
   const moduleStub = {
     exports: {} as {
       default: (props: {
-        searchParams?: { centering?: string; status?: string };
+        searchParams?: { centering?: string; status?: string; page?: string };
       }) => Promise<React.ReactElement>;
     },
   };
@@ -275,6 +362,7 @@ function loadPage(rows = [
     module: moduleStub,
     process,
     require: localRequire,
+    URLSearchParams,
   });
 
   vm.runInContext(pageJavaScript, context, { filename: pagePath });
@@ -283,6 +371,7 @@ function loadPage(rows = [
     Page: moduleStub.exports.default,
     calls,
     shellProps,
+    redirects,
   };
 }
 
@@ -295,6 +384,9 @@ function loadInventoryTabsHelpers() {
     },
     "@/lib/inventory-options": {
       GRADED_RATINGS: ["PSA 10", "PSA 9", "BGS 9.5"],
+    },
+    "@/lib/game-scope": {
+      DEFAULT_PUBLIC_GAME_DB_SLUG: "one_piece",
     },
   };
 
@@ -327,6 +419,50 @@ function loadInventoryTabsHelpers() {
   return moduleStub.exports;
 }
 
+function loadInventoryShellHelpers() {
+  const mocks: Record<string, unknown> = {
+    "next/navigation": {
+      useRouter() {
+        return { push() {} };
+      },
+    },
+    "./InventoryTabs": {
+      __esModule: true,
+      default() {
+        return null;
+      },
+    },
+    "@/lib/game-scope": {
+      DEFAULT_PUBLIC_GAME_DB_SLUG: "one_piece",
+    },
+  };
+
+  function localRequire(specifier: string) {
+    if (Object.prototype.hasOwnProperty.call(mocks, specifier)) return mocks[specifier];
+    return requireFromTest(specifier);
+  }
+
+  const moduleStub = {
+    exports: {} as {
+      applyStatusQuantityDeltas: (
+        initial: Record<string, number>,
+        before: Array<{ status: string; quantity: number }>,
+        after: Array<{ status: string; quantity: number }>
+      ) => Record<string, number>;
+    },
+  };
+  const context = vm.createContext({
+    console,
+    exports: moduleStub.exports,
+    module: moduleStub,
+    process,
+    require: localRequire,
+  });
+
+  vm.runInContext(shellJavaScript, context, { filename: shellPath });
+  return moduleStub.exports;
+}
+
 test("inventory page leaves PSA 10 candidate filter off and attaches latest centering ceilings", async () => {
   const { Page, calls, shellProps } = loadPage();
 
@@ -339,6 +475,8 @@ test("inventory page leaves PSA 10 candidate filter off and attaches latest cent
     "psa9:PSA_9",
     "unmeasured:none",
   ]);
+  assert.equal(shellProps[0].statusQuantities?.new, 3);
+  assert.equal(shellProps[0].psa10CandidateCount, 1);
   assert.ok(
     calls.some((call) =>
       call.columns?.includes(
@@ -358,6 +496,8 @@ test("inventory page applies PSA 10 candidate filter with an inner latest-view j
 
   assert.match(html, /data-candidate-filter="true"/);
   assert.deepEqual(shellProps[0].items.map((item) => item.id), ["psa10"]);
+  assert.equal(shellProps[0].statusQuantities?.new, 1);
+  assert.equal(shellProps[0].psa10CandidateCount, 1);
   assert.ok(
     calls.some((call) =>
       call.columns?.includes(
@@ -368,6 +508,51 @@ test("inventory page applies PSA 10 candidate filter with an inner latest-view j
   assert.ok(
     calls.some((call) => call.column === "inventory_centering_latest.psa_ceiling" && call.value === "PSA_10")
   );
+});
+
+test("inventory dashboard fallback scans past a response cap and keeps totals exact", async () => {
+  const rows = [
+    { ...inventoryItem("new-psa10", "PSA_10"), status: "new", quantity: 2 },
+    { ...inventoryItem("ship-psa10", "PSA_10"), status: "ship", quantity: 1 },
+    { ...inventoryItem("sold-psa9", "PSA_9"), status: "sold", quantity: 3 },
+    { ...inventoryItem("ship-unmeasured", null), status: "ship", quantity: 1 },
+    { ...inventoryItem("grading-unmeasured", null), status: "grading", quantity: 4 },
+  ];
+  const { Page, shellProps } = loadPage(rows, {
+    dashboardRpcMissing: true,
+    responseCap: 2,
+  });
+
+  const element = await Page({});
+  const html = renderToStaticMarkup(element);
+
+  assert.equal(shellProps.length, 1, html);
+  assert.deepEqual({ ...shellProps[0].statusQuantities }, {
+    new: 2,
+    grading: 4,
+    sale: 0,
+    ship: 2,
+    sold: 3,
+  });
+  assert.equal(shellProps[0].psa10CandidateCount, 2);
+  assert.equal(shellProps[0].standaloneShippingItemCount, 2);
+});
+
+test("inventory page redirects an out-of-range page before issuing its paged query", async () => {
+  const { Page, redirects } = loadPage();
+
+  await assert.rejects(
+    () => Page({ searchParams: { page: "999", centering: "psa10" } }),
+    /NEXT_REDIRECT:\/admin\/inventory\?centering=psa10/
+  );
+  assert.deepEqual(redirects, ["/admin/inventory?centering=psa10"]);
+
+  const invalidPage = loadPage();
+  await assert.rejects(
+    () => invalidPage.Page({ searchParams: { page: "0" } }),
+    /NEXT_REDIRECT:\/admin\/inventory/
+  );
+  assert.deepEqual(invalidPage.redirects, ["/admin/inventory"]);
 });
 
 test("inventory centering badge renders only when a latest measurement exists", () => {
@@ -384,4 +569,22 @@ test("inventory centering badge renders only when a latest measurement exists", 
   assert.equal(helpers.shouldShowItemForPsa10Candidates({ centering_ceiling: "PSA_10" }, true), true);
   assert.equal(helpers.shouldShowItemForPsa10Candidates({ centering_ceiling: "PSA_9" }, true), false);
   assert.equal(helpers.shouldShowItemForPsa10Candidates({ centering_ceiling: null }, false), true);
+});
+
+test("inventory status totals apply successful page mutations to the global baseline", () => {
+  const { applyStatusQuantityDeltas } = loadInventoryShellHelpers();
+  const totals = applyStatusQuantityDeltas(
+    { new: 10, grading: 2, sale: 4, ship: 5, sold: 8 },
+    [
+      { status: "new", quantity: 2 },
+      { status: "ship", quantity: 1 },
+    ],
+    [
+      { status: "sale", quantity: 2 },
+      { status: "ship", quantity: 3 },
+      { status: "sold", quantity: 1 },
+    ]
+  );
+
+  assert.deepEqual({ ...totals }, { new: 8, grading: 2, sale: 6, ship: 7, sold: 9 });
 });
