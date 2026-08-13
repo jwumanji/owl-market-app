@@ -148,6 +148,7 @@ export function promoCollectionSets(
       history: [],
       pricingStatus: hasPrice ? "sealed_market" : "catalog_only",
       pricingUpdatedAt: market?.updatedAt ?? null,
+      sourceKind: "catalog_product",
     };
   });
 }

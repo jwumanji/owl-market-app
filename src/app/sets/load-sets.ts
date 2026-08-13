@@ -25,6 +25,27 @@ import {
 } from "./promo-collections";
 import { classifySetType } from "./set-taxonomy";
 
+const APPROVED_IMAGE_ASSET_STATUSES = new Set([
+  "approved",
+  "cleared",
+  "licensed",
+  "ok",
+  "owned",
+  "permitted",
+  "public_domain",
+  "tcgplayer_images_approved",
+]);
+
+function gameAllowsTcgPlayerCardImages(metadata: Record<string, unknown> | null | undefined) {
+  const assetStatus = typeof metadata?.asset_status === "string"
+    ? metadata.asset_status.trim().toLowerCase()
+    : "";
+  const launchGate = typeof metadata?.public_launch_gate === "string"
+    ? metadata.public_launch_gate.trim().toLowerCase()
+    : "";
+  return APPROVED_IMAGE_ASSET_STATUSES.has(assetStatus) || launchGate === "tcgplayer_images_only";
+}
+
 // ---------------------------------------------------------------------------
 // loadSets() — groups cards by cards.set_id so each physical printing belongs
 // to the product that distributed it. printed_set_code remains origin-lineage
@@ -474,6 +495,7 @@ async function loadCatalogSets(
       history,
       comingSoon: totalCards === 0,
       pricingStatus: hasPricing ? "priced" : "catalog_only",
+      sourceKind: "indexed_release" as const,
     };
   });
 
@@ -1035,6 +1057,7 @@ async function loadSetsUncached(options: {
       history,
       comingSoon: totalRows === 0,
       pricingStatus: pricedRows > 0 ? "priced" : "catalog_only",
+      sourceKind: "indexed_release" as const,
     };
   });
   const extraSets: Array<Record<string, unknown>> = [];

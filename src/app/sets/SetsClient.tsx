@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useRef, useState, type CSSProperties } from "react";
+import { useMemo, useState, type CSSProperties } from "react";
 import { gamePath } from "@/lib/game-routes";
 import {
   SET_CATEGORY_ORDER,
@@ -37,6 +37,18 @@ type CategorySummary = {
   color: string;
 };
 
+type IndexCardSummary = Omit<CategorySummary, "key"> & {
+  key: CategoryFilter;
+  shortCode: string;
+};
+
+type CategoryRow = {
+  summary: CategorySummary;
+  members: SetData[];
+  visibleMembers: SetData[];
+  filtered: boolean;
+};
+
 const CATEGORY_COLORS: Record<SetCategoryKey, string> = {
   booster: "#E89512",
   extra_premium: "#8A63D2",
@@ -44,6 +56,15 @@ const CATEGORY_COLORS: Record<SetCategoryKey, string> = {
   promo_cards: "#D95D96",
   promo_products: "#D9633B",
   organized: "#2D9961",
+};
+
+const CATEGORY_DESCRIPTIONS: Record<SetCategoryKey, string> = {
+  booster: "Core booster releases ranked within their own market index.",
+  extra_premium: "Extra and premium releases with concentrated collector value.",
+  starter: "Preconstructed decks and their complete singles-basket value.",
+  promo_cards: "Promotion-card pools tracked as their own release family.",
+  promo_products: "Official collections and special products with catalog coverage.",
+  organized: "Tournament and organized-play releases tracked separately.",
 };
 
 function finiteNumber(value: number | null | undefined): number | null {
@@ -188,14 +209,12 @@ function SparkSVG({ data, up, w = 260, h = 40 }: { data: number[]; up: boolean; 
 
 function CategoryIndexCard({
   summary,
-  active,
   priority,
-  onSelect,
+  href,
 }: {
-  summary: CategorySummary;
-  active: boolean;
+  summary: IndexCardSummary;
   priority: boolean;
-  onSelect: () => void;
+  href: string;
 }) {
   const hasIndex = summary.liveMembers.length > 0;
   const coverage = summary.printings > 0 ? (summary.pricedPrintings / summary.printings) * 100 : null;
@@ -206,15 +225,14 @@ function CategoryIndexCard({
   } as CSSProperties;
 
   return (
-    <button
-      type="button"
-      className={`sets-v2-category${active ? " active" : ""}`}
+    <a
+      className="sets-v2-category"
       style={style}
-      onClick={onSelect}
-      aria-pressed={active}
+      href={href}
+      aria-label={`Jump to ${summary.label} releases`}
     >
       <span className="sets-v2-category-top">
-        <span className="sets-v2-category-code">{SET_CATEGORY_SHORT_CODES[summary.key]}</span>
+        <span className="sets-v2-category-code">{summary.shortCode}</span>
         <span>{summary.members.length} {summary.members.length === 1 ? "release" : "releases"}</span>
       </span>
       <span className="sets-v2-category-identity">
@@ -234,8 +252,8 @@ function CategoryIndexCard({
       </span>
       <span className="sets-v2-category-market">
         <span>
-          <strong>{hasIndex ? fmtUsd(summary.value) : `${summary.uniqueCards.toLocaleString()} cards`}</strong>
-          <small>{hasIndex ? "Singles index" : summary.unknownCounts > 0 ? "Known catalog contents" : "Catalog contents"}</small>
+          <strong>{hasIndex ? fmtUsd(summary.value) : `${summary.uniqueCards.toLocaleString()} declared`}</strong>
+          <small>{hasIndex ? "Singles index" : `Card inclusions · ${summary.members.length - summary.unknownCounts} products counted`}</small>
         </span>
         {hasIndex ? <MetricDelta value={summary.change7d} period="7D" compact /> : <span className="sets-v2-category-catalog">Catalog only</span>}
       </span>
@@ -247,10 +265,10 @@ function CategoryIndexCard({
         )}
       </span>
       <span className="sets-v2-category-foot">
-        <span>{summary.uniqueCards.toLocaleString()} unique cards</span>
-        <span>{hasIndex ? (coverage == null ? "No pricing" : `${Math.round(coverage)}% priced`) : "No price index"}</span>
+        <span>{hasIndex ? `${summary.uniqueCards.toLocaleString()} unique cards` : `${summary.members.length} catalog products`}</span>
+        <span>{hasIndex ? (coverage == null ? "No pricing" : `${Math.round(coverage)}% priced`) : summary.unknownCounts > 0 ? `${summary.unknownCounts} counts pending` : "All counts known"}</span>
       </span>
-    </button>
+    </a>
   );
 }
 
@@ -267,11 +285,13 @@ function SetIndexCard({
   gameRouteSlug?: string | null;
   priority?: boolean;
 }) {
-  const catalogOnly = isCatalogOnly(set);
+  const catalogProduct = set.sourceKind === "catalog_product";
+  const unpriced = !hasLivePricing(set);
   const type = set.type ?? classifySetType(set.code);
   const unique = uniqueCardCount(set);
   const printings = printingCount(set);
   const priced = pricedPrintingCount(set);
+  const displayRank = showRank && !unpriced;
   const historySpark = (set.history ?? []).map((point) => point.value);
   const spark = historySpark.length >= 2 ? historySpark : set.spark;
   const style = {
@@ -288,8 +308,8 @@ function SetIndexCard({
       prefetch={false}
     >
       <span className="sets-v2-card-top">
-        <span className={showRank ? "sets-v2-card-rank" : "sets-v2-card-family"}>
-          {showRank ? `#${rank}` : SET_TYPE_LABELS[type]}
+        <span className={displayRank ? "sets-v2-card-rank" : "sets-v2-card-family"}>
+          {displayRank ? `#${rank}` : SET_TYPE_LABELS[type]}
         </span>
         <span className="sets-v2-card-code">
           <span className="sets-v2-card-dot" aria-hidden />
@@ -315,20 +335,20 @@ function SetIndexCard({
           fallbackImageKind={set.representativeImageKind}
           variant="card"
         />
-        {catalogOnly ? <span className="sets-v2-card-status">Catalog profile</span> : null}
+        {unpriced ? <span className="sets-v2-card-status">{catalogProduct ? "Catalog profile" : "Pricing pending"}</span> : null}
       </span>
 
       <span className="sets-v2-card-market">
         <span className="sets-v2-card-market-line">
           <span className="sets-v2-card-value">
-            <strong>{catalogOnly ? (set.catalogCardCountKnown === false ? "Contents pending" : `${unique.toLocaleString()} cards`) : fmtUsd(set.price)}</strong>
-            <small>{catalogOnly ? "Official product catalog" : "Singles index · TCG market"}</small>
+            <strong>{unpriced ? (set.catalogCardCountKnown === false ? "Contents pending" : `${unique.toLocaleString()} cards`) : fmtUsd(set.price)}</strong>
+            <small>{catalogProduct ? "Official product catalog" : unpriced ? "Indexed release · pricing pending" : "Singles index · TCG market"}</small>
           </span>
-          {catalogOnly ? <span className="sets-v2-card-catalog-tag">No price index</span> : <MetricDelta value={set.chg7d} period="7D" compact />}
+          {unpriced ? <span className="sets-v2-card-catalog-tag">No price index</span> : <MetricDelta value={set.chg7d} period="7D" compact />}
         </span>
 
         <span className="sets-v2-card-spark" aria-hidden>
-          {!catalogOnly && spark.length >= 2 ? (
+          {!unpriced && spark.length >= 2 ? (
             <SparkSVG data={spark} up={(set.chg30d ?? set.chg7d ?? 0) >= 0} h={34} />
           ) : (
             <span className="sets-v2-spark-empty" />
@@ -338,10 +358,93 @@ function SetIndexCard({
         <span className="sets-v2-card-stats">
           <span><small>Unique</small><strong>{set.catalogCardCountKnown === false ? "—" : unique.toLocaleString()}</strong></span>
           <span><small>Printings</small><strong>{set.catalogCardCountKnown === false ? "—" : printings.toLocaleString()}</strong></span>
-          <span><small>Priced</small><strong>{catalogOnly ? "—" : `${priced.toLocaleString()} / ${printings.toLocaleString()}`}</strong></span>
+          <span><small>Priced</small><strong>{unpriced ? "—" : `${priced.toLocaleString()} / ${printings.toLocaleString()}`}</strong></span>
         </span>
       </span>
     </Link>
+  );
+}
+
+function CategorySetRow({
+  row,
+  expanded,
+  gameRouteSlug,
+  onExpand,
+}: {
+  row: CategoryRow;
+  expanded: boolean;
+  gameRouteSlug?: string | null;
+  onExpand: () => void;
+}) {
+  const { summary, members, visibleMembers } = row;
+  const hasIndex = summary.liveMembers.length > 0;
+  const coverage = summary.printings > 0 ? (summary.pricedPrintings / summary.printings) * 100 : null;
+  const headingId = `sets-${summary.key}-heading`;
+  const gridId = `sets-${summary.key}-grid`;
+  const style = {
+    ["--category-color" as string]: summary.color,
+    ["--category-tint" as string]: `${summary.color}18`,
+  } as CSSProperties;
+
+  return (
+    <section
+      className="sets-v2-category-row"
+      id={`sets-${summary.key}`}
+      aria-labelledby={headingId}
+      style={style}
+    >
+      <div className="sets-v2-category-row-head">
+        <div className="sets-v2-category-row-title">
+          <span className="sets-v2-category-row-code">{SET_CATEGORY_SHORT_CODES[summary.key]}</span>
+          <span>
+            <span className="sets-v2-category-row-kicker">
+              {row.filtered
+                ? `${members.length} matching ${members.length === 1 ? "release" : "releases"}`
+                : `${summary.members.length} ${summary.members.length === 1 ? "release" : "releases"}${hasIndex && coverage != null ? ` · ${Math.round(coverage)}% priced` : ""}`}
+            </span>
+            <h3 id={headingId}>{summary.label}</h3>
+            <p>{CATEGORY_DESCRIPTIONS[summary.key]}</p>
+          </span>
+        </div>
+
+        <div className="sets-v2-category-row-market">
+          {hasIndex ? (
+            <span className="sets-v2-category-row-index">
+              <span>
+                <small>Category index</small>
+                <strong>{fmtUsd(summary.value)}</strong>
+              </span>
+              <MetricDelta value={summary.change7d} period="7D" compact />
+            </span>
+          ) : (
+            <span className="sets-v2-category-catalog">Catalog only · no price index</span>
+          )}
+          {!row.filtered && (expanded || members.length > visibleMembers.length) ? (
+            <button
+              type="button"
+              className="sets-v2-category-row-expand"
+              onClick={onExpand}
+              aria-expanded={expanded}
+              aria-controls={gridId}
+            >
+              {expanded ? "Show fewer" : `View all ${members.length}`} <span aria-hidden>{expanded ? "↑" : "→"}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="sets-v2-category-row-grid" id={gridId}>
+        {visibleMembers.map((set, index) => (
+          <SetIndexCard
+            key={`${set.slug}:${set.code}`}
+            set={set}
+            rank={index + 1}
+            showRank={false}
+            gameRouteSlug={gameRouteSlug}
+          />
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -356,12 +459,11 @@ export default function SetsClient({
   gameName?: string;
   loadError?: string | null;
 }) {
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
   const [yearFilter, setYearFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>("price");
   const [dir, setDir] = useState<SortDir>("desc");
-  const browseRef = useRef<HTMLElement>(null);
+  const [expandedCategories, setExpandedCategories] = useState<SetCategoryKey[]>([]);
   const sets = initialSets;
 
   const categorySummaries = useMemo<CategorySummary[]>(() => {
@@ -393,13 +495,9 @@ export default function SetsClient({
     });
   }, [sets]);
 
-  const catalogProducts = useMemo(
-    () => sets.filter((set) => Boolean(set.officialUrl) && isCatalogOnly(set)),
-    [sets]
-  );
   const indexedReleases = useMemo(
-    () => sets.filter((set) => !catalogProducts.includes(set)),
-    [sets, catalogProducts]
+    () => sets.filter((set) => set.sourceKind !== "catalog_product"),
+    [sets]
   );
   const liveSets = useMemo(() => indexedReleases.filter(hasLivePricing), [indexedReleases]);
   const totalValue = useMemo(
@@ -431,14 +529,13 @@ export default function SetsClient({
   const filtered = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
     return sets.filter((set) => {
-      if (categoryFilter !== "all" && categoryForSet(set) !== categoryFilter) return false;
       if (yearFilter !== "all" && String(set.year) !== yearFilter) return false;
       if (!query) return true;
       return [set.code, set.name, set.language, SET_TYPE_LABELS[set.type ?? classifySetType(set.code)]]
         .filter(Boolean)
         .some((value) => String(value).toLocaleLowerCase().includes(query));
     });
-  }, [sets, categoryFilter, yearFilter, search]);
+  }, [sets, yearFilter, search]);
 
   const sorted = useMemo(() => {
     const multiplier = dir === "asc" ? 1 : -1;
@@ -456,19 +553,68 @@ export default function SetsClient({
       return ((aValue - bValue) * multiplier) || a.code.localeCompare(b.code, undefined, { numeric: true });
     });
   }, [filtered, sort, dir]);
-  const hasActiveFilters = categoryFilter !== "all" || yearFilter !== "all" || search.trim().length > 0;
-  const showRank = sort !== "code" && sort !== "name";
-  const coverage = totalPrintings > 0 ? (totalPriced / totalPrintings) * 100 : null;
 
-  function selectCategory(key: SetCategoryKey) {
-    setCategoryFilter((current) => current === key ? "all" : key);
-    requestAnimationFrame(() => browseRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
-  }
+  const overallIndexSummary = useMemo<IndexCardSummary | null>(() => {
+    const leaderPool = liveSets.length > 0 ? liveSets : indexedReleases;
+    const leader = [...leaderPool].sort((a, b) => (
+      (finiteNumber(b.price) ?? 0) - (finiteNumber(a.price) ?? 0)
+      || uniqueCardCount(b) - uniqueCardCount(a)
+    ))[0];
+    if (!leader) return null;
+
+    return {
+      key: "all",
+      shortCode: "ALL",
+      label: "All Sets Index",
+      members: indexedReleases,
+      liveMembers: liveSets,
+      leader,
+      value: totalValue,
+      change7d: weightedChange(liveSets, "chg7d"),
+      change30d: weightedChange(liveSets, "chg30d"),
+      uniqueCards: totalUnique,
+      printings: totalPrintings,
+      pricedPrintings: totalPriced,
+      unknownCounts: 0,
+      history: aggregateHistory(liveSets),
+      color: "#FF4936",
+    };
+  }, [indexedReleases, liveSets, totalPriced, totalPrintings, totalUnique, totalValue]);
+
+  const indexCards = useMemo<IndexCardSummary[]>(() => [
+    ...(overallIndexSummary ? [overallIndexSummary] : []),
+    ...categorySummaries.map((summary) => ({
+      ...summary,
+      shortCode: SET_CATEGORY_SHORT_CODES[summary.key],
+    })),
+  ], [categorySummaries, overallIndexSummary]);
+
+  const categoryRows = useMemo<CategoryRow[]>(() => {
+    const showEveryMatch = yearFilter !== "all" || search.trim().length > 0;
+    return categorySummaries.flatMap((summary) => {
+      const members = sorted.filter((set) => categoryForSet(set) === summary.key);
+      if (members.length === 0) return [];
+      const expanded = expandedCategories.includes(summary.key);
+      return [{
+        summary,
+        members,
+        visibleMembers: showEveryMatch || expanded ? members : members.slice(0, 4),
+        filtered: showEveryMatch,
+      }];
+    });
+  }, [categorySummaries, expandedCategories, search, sorted, yearFilter]);
+
+  const hasActiveFilters = yearFilter !== "all" || search.trim().length > 0;
 
   function clearFilters() {
-    setCategoryFilter("all");
     setYearFilter("all");
     setSearch("");
+  }
+
+  function toggleCategory(key: SetCategoryKey) {
+    setExpandedCategories((current) => (
+      current.includes(key) ? current.filter((item) => item !== key) : [...current, key]
+    ));
   }
 
   return (
@@ -494,78 +640,38 @@ export default function SetsClient({
         </div>
       </header>
 
-      <section className="sets-v2-overview" aria-labelledby="sets-market-overview">
-        <div className="sets-v2-overview-primary">
-          <span className="sets-v2-section-kicker" id="sets-market-overview">All indexed releases</span>
-          <div className="sets-v2-overview-value-row">
-            <strong>{fmtUsd(totalValue)}</strong>
-            <MetricDelta value={weightedChange(liveSets, "chg7d")} period="7D" />
-          </div>
-          <p>Current TCG market value of every priced English printing in the indexed release catalog.</p>
-        </div>
-        <div className="sets-v2-overview-stats">
-          <div><span>Indexed releases</span><strong>{indexedReleases.length}</strong><small>{liveSets.length} with prices</small></div>
-          <div><span>Unique cards</span><strong>{totalUnique.toLocaleString()}</strong><small>Variants collapsed</small></div>
-          <div><span>Printings</span><strong>{totalPrintings.toLocaleString()}</strong><small>{totalPriced.toLocaleString()} priced</small></div>
-          <div><span>Price coverage</span><strong>{coverage == null ? "—" : `${Math.round(coverage)}%`}</strong><small>{catalogProducts.length} catalog products separate</small></div>
-        </div>
-      </section>
-
-      {categorySummaries.length > 0 ? (
+      {indexCards.length > 0 ? (
         <section className="sets-v2-categories" aria-labelledby="sets-category-heading">
           <div className="sets-v2-section-head">
             <div>
-              <span className="sets-v2-section-kicker">Quick snapshot</span>
-              <h2 id="sets-category-heading">Browse by category</h2>
+              <span className="sets-v2-section-kicker">Market at a glance</span>
+              <h2 id="sets-category-heading">Set index overview</h2>
             </div>
-            <p>Each live category rolls up its sets into one comparable singles index.</p>
+            <p>Compare total value, movement, coverage, and the leading release in every set family.</p>
           </div>
           <div className="sets-v2-category-grid">
-            {categorySummaries.map((summary, index) => (
+            {indexCards.map((summary, index) => (
               <CategoryIndexCard
                 key={summary.key}
                 summary={summary}
-                active={categoryFilter === summary.key}
                 priority={index < 2}
-                onSelect={() => selectCategory(summary.key)}
+                href={summary.key === "all" ? "#sets-by-category" : `#sets-${summary.key}`}
               />
             ))}
           </div>
         </section>
       ) : null}
 
-      <section className="sets-v2-browser" ref={browseRef} aria-labelledby="sets-browser-heading">
+      <section className="sets-v2-browser" id="sets-by-category" aria-labelledby="sets-browser-heading">
         <div className="sets-v2-section-head sets-v2-browser-head">
           <div>
-            <span className="sets-v2-section-kicker">Release directory</span>
-            <h2 id="sets-browser-heading">All releases</h2>
+            <span className="sets-v2-section-kicker">Market by release family</span>
+            <h2 id="sets-browser-heading">Sets by category</h2>
           </div>
-          <p>Use the artwork, set code, and coverage stats to orient before opening a release.</p>
+          <p>Each row surfaces its four leading releases. Expand any category for the complete set library.</p>
         </div>
 
         <div className="sets-v2-toolbar">
-          <div className="sets-v2-f-group" aria-label="Filter by release category">
-            <button
-              type="button"
-              className={`sets-v2-f-tab ${categoryFilter === "all" ? "on" : ""}`}
-              onClick={() => setCategoryFilter("all")}
-              aria-pressed={categoryFilter === "all"}
-            >
-              All <span>{sets.length}</span>
-            </button>
-            {categorySummaries.map((summary) => (
-              <button
-                key={summary.key}
-                type="button"
-                className={`sets-v2-f-tab ${categoryFilter === summary.key ? "on" : ""}`}
-                onClick={() => setCategoryFilter(summary.key)}
-                aria-pressed={categoryFilter === summary.key}
-              >
-                {summary.label} <span>{summary.members.length}</span>
-              </button>
-            ))}
-          </div>
-
           <div className="sets-v2-toolbar-controls">
             <label className="sets-v2-search">
               <span className="sr-only">Search sets</span>
@@ -608,8 +714,11 @@ export default function SetsClient({
         </div>
 
         <div className="sets-v2-result-bar" aria-live="polite">
-          <span><strong>{sorted.length}</strong> {sorted.length === 1 ? "release" : "releases"}</span>
-          {hasActiveFilters ? <button type="button" onClick={clearFilters}>Clear filters ×</button> : <span>Market releases and official catalog products</span>}
+          <span>
+            <strong>{sorted.length}</strong> {sorted.length === 1 ? "release" : "releases"}
+            {categoryRows.length > 0 ? ` across ${categoryRows.length} ${categoryRows.length === 1 ? "category" : "categories"}` : ""}
+          </span>
+          {hasActiveFilters ? <button type="button" onClick={clearFilters}>Clear filters ×</button> : <span>Top four shown per category · expand a row to see all</span>}
         </div>
 
         {sorted.length === 0 ? (
@@ -619,14 +728,14 @@ export default function SetsClient({
             <button type="button" onClick={clearFilters}>Clear all filters</button>
           </div>
         ) : (
-          <div className="sets-v2-card-grid">
-            {sorted.map((set, index) => (
-              <SetIndexCard
-                key={`${set.slug}:${set.code}`}
-                set={set}
-                rank={index + 1}
-                showRank={showRank}
+          <div className="sets-v2-category-rows">
+            {categoryRows.map((row) => (
+              <CategorySetRow
+                key={row.summary.key}
+                row={row}
+                expanded={expandedCategories.includes(row.summary.key)}
                 gameRouteSlug={gameRouteSlug}
+                onExpand={() => toggleCategory(row.summary.key)}
               />
             ))}
           </div>

@@ -40,6 +40,8 @@ export interface SetData {
   comingSoon?: boolean;
   pricingStatus?: "priced" | "sealed_market" | "catalog_only";
   pricingUpdatedAt?: string | null;
+  /** Distinguishes database-backed releases from static official product profiles. */
+  sourceKind?: "indexed_release" | "catalog_product";
 }
 
 export function hasSetPricing(set: SetData) {
