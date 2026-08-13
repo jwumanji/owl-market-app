@@ -4,11 +4,13 @@ import { useCallback, useRef, useState } from "react";
 import Image from "next/image";
 import { getSetImageUrl } from "./set-images";
 
-type Variant = "table" | "headline";
+type Variant = "table" | "headline" | "category" | "card";
 
 const SIZE: Record<Variant, { w: number; h: number; cls: string; placeholderCls: string }> = {
   table:    { w: 52, h: 36, cls: "sv2-thumb",        placeholderCls: "sv2-thumb-placeholder" },
   headline: { w: 64, h: 44, cls: "sets-v2-hl-thumb", placeholderCls: "sets-v2-hl-thumb-placeholder" },
+  category: { w: 82, h: 62, cls: "sets-v2-category-thumb", placeholderCls: "sets-v2-category-thumb-placeholder" },
+  card:     { w: 320, h: 200, cls: "sets-v2-card-thumb", placeholderCls: "sets-v2-card-thumb-placeholder" },
 };
 
 /**
@@ -24,6 +26,8 @@ export default function SetThumb({
   code,
   color,
   imageUrl,
+  fallbackImageUrl = null,
+  fallbackImageKind = "card",
   variant = "table",
   priority = false,
 }: {
@@ -31,17 +35,22 @@ export default function SetThumb({
   code: string;
   color: string;
   imageUrl?: string | null;
+  fallbackImageUrl?: string | null;
+  fallbackImageKind?: "product" | "card";
   variant?: Variant;
   priority?: boolean;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [pos, setPos] = useState<{ x: number; y: number; flipLeft: boolean } | null>(null);
-  const imgUrl = imageUrl ?? getSetImageUrl(slug);
-  const productImage = imgUrl?.includes("/promo-") ?? false;
+  const curatedImageUrl = getSetImageUrl(slug);
+  const imgUrl = imageUrl ?? curatedImageUrl ?? fallbackImageUrl;
+  const productImage = imageUrl != null
+    ? imageUrl.includes("/promo-")
+    : Boolean(curatedImageUrl) || fallbackImageKind === "product";
   const sz = SIZE[variant];
 
   const showPreview = useCallback(() => {
-    if (!imgUrl || !ref.current) return;
+    if (variant === "card" || variant === "category" || !imgUrl || !ref.current) return;
     const r = ref.current.getBoundingClientRect();
     const PREVIEW_W = 232;
     const PAD = 10;
@@ -49,7 +58,7 @@ export default function SetThumb({
     const rightEdge = r.right + PAD + PREVIEW_W;
     const flipLeft = rightEdge > window.innerWidth - 12;
     setPos({ x: flipLeft ? r.left - PAD : r.right + PAD, y: r.top + r.height / 2, flipLeft });
-  }, [imgUrl]);
+  }, [imgUrl, variant]);
 
   const hidePreview = useCallback(() => setPos(null), []);
 
@@ -67,7 +76,7 @@ export default function SetThumb({
         {imgUrl ? (
           <Image
             src={imgUrl}
-            alt={`${code} box art`}
+            alt={productImage ? `${code} product art` : `${code} representative card`}
             className={productImage ? "is-product-image" : undefined}
             width={sz.w}
             height={sz.h}
@@ -77,11 +86,12 @@ export default function SetThumb({
           />
         ) : (
           <span className={sz.placeholderCls} aria-hidden>
-            {code.replace(/[0-9]/g, "")[0] ?? "·"}
+            <span>{code}</span>
+            <small>Set art unavailable</small>
           </span>
         )}
       </span>
-      {pos && imgUrl && (
+      {variant !== "card" && variant !== "category" && pos && imgUrl && (
         <div
           className={`sv2-thumb-preview ${pos.flipLeft ? "flip-left" : ""}`}
           style={{ left: pos.x, top: pos.y }}

@@ -85,42 +85,39 @@ function PerfCell({ period, v }: { period: string; v: number | null }) {
   );
 }
 
-function hashSeed(value: string): number {
-  let hash = 2166136261;
-  for (let i = 0; i < value.length; i += 1) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
+function chartDataForRange(set: SetData, range: RangeKey): { x: string; y: number }[] {
+  const history = [...(set.history ?? [])].sort((a, b) => a.date.localeCompare(b.date));
+  if (history.length < 2) return [];
+
+  const lastDate = new Date(`${history[history.length - 1]!.date}T00:00:00Z`);
+  const cutoff = new Date(lastDate);
+  cutoff.setUTCDate(cutoff.getUTCDate() - RANGE_DAYS[range]);
+  const ranged = range === "max"
+    ? history
+    : history.filter((point) => new Date(`${point.date}T00:00:00Z`) >= cutoff);
+  const points = ranged.length >= 2 ? ranged : history.slice(-2);
+
+  return points.map((point) => ({
+    x: new Date(`${point.date}T00:00:00Z`).toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      timeZone: "UTC",
+    }),
+    y: point.value,
+  }));
 }
 
-function seededRandom(seed: number) {
-  let state = seed || 1;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
-
-function generateChartData(set: SetData, range: RangeKey, seed: number): { x: string; y: number }[] {
-  const numDays = RANGE_DAYS[range];
-  const base = set.price;
-  const vol = base * 0.03;
-  const trend = (set.chg7d ?? set.chg30d ?? 0) / 100;
-  const pts: { x: string; y: number }[] = [];
-  let p = base * (1 - trend * 0.9);
-  const len = Math.max(numDays, 7);
-  const rand = seededRandom(hashSeed(`${set.slug}:${range}:${seed}`));
-
-  for (let i = len; i >= 0; i--) {
-    const d = new Date();
-    d.setDate(d.getDate() - i);
-    const noise = (rand() - 0.46) * vol;
-    p = Math.max(p + (trend * base) / len + noise, base * 0.2);
-    pts.push({ x: d.toLocaleDateString("en-US", { month: "short", day: "numeric" }), y: +p.toFixed(2) });
-  }
-  if (pts.length > 0) pts[pts.length - 1].y = base;
-  return pts;
+function historyChange(set: SetData, minimumDays = 0): number | null {
+  const history = [...(set.history ?? [])].sort((a, b) => a.date.localeCompare(b.date));
+  if (history.length < 2) return null;
+  const first = history[0]!;
+  const last = history[history.length - 1]!;
+  const span = (
+    new Date(`${last.date}T00:00:00Z`).valueOf()
+    - new Date(`${first.date}T00:00:00Z`).valueOf()
+  ) / 86_400_000;
+  if (span < minimumDays || first.value <= 0) return null;
+  return ((last.value - first.value) / first.value) * 100;
 }
 
 function chgCell(v: number | null) {
@@ -143,7 +140,6 @@ export default function SetDetailClient({
 }) {
   const router = useRouter();
   const [range, setRange] = useState<RangeKey>("1m");
-  const [chartSeed, setChartSeed] = useState(0);
 
   const colorCss = useMemo(() => ({
     ["--set-color" as string]: set.color,
@@ -151,10 +147,7 @@ export default function SetDetailClient({
     ["--set-color-bd" as string]: hexToRgba(set.color, 0.32),
   } as React.CSSProperties), [set.color]);
 
-  const chartPoints = useMemo(
-    () => hasSetChartData(set) ? generateChartData(set, range, chartSeed) : [],
-    [set, range, chartSeed],
-  );
+  const chartPoints = useMemo(() => chartDataForRange(set, range), [set, range]);
 
   const boosters = allSets.filter((s) => (s.type ?? "") === "op");
   const mains = allSets.filter((s) => (s.type ?? "") === "main");
@@ -162,6 +155,7 @@ export default function SetDetailClient({
   const premiums = allSets.filter((s) => (s.type ?? "") === "prb");
   const starters = allSets.filter((s) => (s.type ?? "") === "st");
   const promos = allSets.filter((s) => (s.type ?? "") === "promo");
+  const specials = allSets.filter((s) => (s.type ?? "") === "special");
   const organized = allSets.filter((s) => (s.type ?? "") === "organized");
   const judges = allSets.filter((s) => (s.type ?? "") === "judge");
 
@@ -171,9 +165,14 @@ export default function SetDetailClient({
   const catalogCardCountKnown = set.catalogCardCountKnown !== false;
   const catalogCards = set.catalogCards ?? [];
   const cardCount = setCardCount(set);
+  const uniqueCards = set.uniqueCards ?? cardCount;
+  const printings = set.printings ?? cardCount;
+  const pricedPrintings = set.pricedPrintings ?? set.cards;
   const hasPricing = hasSetPricing(set);
-  const chartReady = hasSetChartData(set);
+  const chartReady = hasSetChartData(set) && chartPoints.length >= 2;
   const deltaClass = set.chg30d == null || set.chg30d === 0 ? "flat" : set.chg30d > 0 ? "up" : "dn";
+  const maxHistoryChange = historyChange(set);
+  const yearHistoryChange = historyChange(set, 330);
 
   const imgFile = getSetImageFile(set.slug);
 
@@ -191,7 +190,6 @@ export default function SetDetailClient({
 
   function changeRange(next: RangeKey) {
     setRange(next);
-    setChartSeed((s) => s + 1);
   }
 
   return (
@@ -256,6 +254,12 @@ export default function SetDetailClient({
             <div className="setd-switcher-chips">{promos.map(chip)}</div>
           </div>
         )}
+        {specials.length > 0 && (
+          <div className="setd-switcher-row">
+            <span className="setd-switcher-label">Special</span>
+            <div className="setd-switcher-chips">{specials.map(chip)}</div>
+          </div>
+        )}
         {organized.length > 0 && (
           <div className="setd-switcher-row">
             <span className="setd-switcher-label">Organized</span>
@@ -278,18 +282,31 @@ export default function SetDetailClient({
               {imgFile ? (
                 <Image
                   src={`/sets/${imgFile}`}
-                  alt={`${set.code} ${set.name} Booster Box`}
-                  className={imgFile.startsWith("promo-") ? "is-product-image" : undefined}
+                  alt={`${set.code} ${set.name} product art`}
+                  className="is-product-image"
                   width={110}
                   height={152}
                   sizes="110px"
                   priority
                 />
+              ) : set.representativeImage ? (
+                <FastCardImage
+                  src={set.representativeImage}
+                  alt={`${set.code} representative card`}
+                  className="is-product-image"
+                  width={110}
+                  height={152}
+                  sizes="110px"
+                  loading="eager"
+                  fetchPriority="high"
+                />
               ) : (
                 boxArtIcon(set.code)
               )}
             </div>
-            <div className="setd-id-art-label">{boxArtCaption(set.code)}</div>
+            <div className="setd-id-art-label">
+              {!imgFile && set.representativeImage ? `Representative Card · ${set.code}` : boxArtCaption(set.code)}
+            </div>
           </div>
           <div className="setd-id-head">
             <div className="setd-id-head-bg" />
@@ -299,8 +316,8 @@ export default function SetDetailClient({
               {officialPromoProduct
                 ? `${set.language ? `${set.language} ` : ""}official Bandai promotional release${catalogCardCountKnown ? ` with ${cardCount.toLocaleString()} included cards` : ""}.`
                 : catalogOnly
-                ? `${gameName} ${set.code} - ${cardCount.toLocaleString()} catalog cards imported. Pricing is not enabled yet.`
-                : `${gameName} ${set.code} - ${set.cards} priced cards in this print run.`}
+                ? `${gameName} ${set.code} - ${cardCount.toLocaleString()} catalog cards imported. No live prices are available for this set yet.`
+                : `${gameName} ${set.code} · ${uniqueCards.toLocaleString()} unique cards and ${pricedPrintings.toLocaleString()} priced printings.`}
               {set.officialUrl && (
                 <>
                   {" "}
@@ -325,7 +342,7 @@ export default function SetDetailClient({
               <span className="setd-id-val">{hasPricing ? set.atl : "—"}</span>
             </div>
             <div className="setd-id-row">
-              <span className="setd-id-key">{officialPromoProduct ? "Cards Included" : catalogOnly ? "Cards Imported" : "Cards Priced"}</span>
+              <span className="setd-id-key">{officialPromoProduct ? "Cards Included" : catalogOnly ? "Cards Imported" : "Printings Priced"}</span>
               <span className="setd-id-val">
                 {sealedMarket || catalogOnly
                   ? catalogCardCountKnown ? cardCount.toLocaleString() : "—"
@@ -346,7 +363,7 @@ export default function SetDetailClient({
         <div className="setd-chart-card">
           <div className="setd-cc-head">
             <div>
-              <div className="setd-cc-eyebrow">{sealedMarket ? "Sealed Market Performance" : "Index Performance"}</div>
+              <div className="setd-cc-eyebrow">{sealedMarket ? "Sealed Market Performance" : "Weekly Index History"}</div>
               <div className="setd-cc-title">{set.code} {set.name} {sealedMarket ? "Sealed Market" : "Index"}</div>
               <div className="setd-cc-price-row">
                 <span className="setd-cc-price">{hasPricing ? fmtUsd(set.price) : "—"}</span>
@@ -361,7 +378,7 @@ export default function SetDetailClient({
                     ? set.comingSoon
                       ? "Upcoming release · TCGplayer preorder market · USD"
                       : "One unopened product · TCGplayer market · USD"
-                    : `Total card value · ${set.cards} cards tracked · USD`
+                    : `${uniqueCards.toLocaleString()} unique cards · ${pricedPrintings.toLocaleString()} of ${printings.toLocaleString()} printings priced · USD`
                   : `${cardCount.toLocaleString()} catalog cards tracked`}
               </div>
             </div>
@@ -387,7 +404,7 @@ export default function SetDetailClient({
             ) : sealedMarket ? (
               <div className="setd-cc-empty">Sealed price history is building.</div>
             ) : (
-              <div className="setd-cc-empty">No price history yet for this set.</div>
+              <div className="setd-cc-empty">Weekly index history is not available for this set yet.</div>
             )}
           </div>
           <div className="setd-perf-strip">
@@ -395,8 +412,8 @@ export default function SetDetailClient({
             <PerfCell period="24H" v={hasPricing ? set.chg1d : null} />
             <PerfCell period="7D" v={hasPricing ? set.chg7d : null} />
             <PerfCell period="30D" v={hasPricing ? set.chg30d : null} />
-            <PerfCell period="1Y" v={hasPricing ? set.chgMax : null} />
-            <PerfCell period="MAX" v={hasPricing ? set.chgMax : null} />
+            <PerfCell period="1Y" v={hasPricing ? sealedMarket ? set.chgMax : yearHistoryChange : null} />
+            <PerfCell period="MAX" v={hasPricing ? sealedMarket ? set.chgMax : maxHistoryChange : null} />
           </div>
         </div>
       </div>
@@ -414,8 +431,10 @@ export default function SetDetailClient({
                   ? `${cardCount.toLocaleString()} cards listed by Bandai · card-level catalog mapping pending`
                   : "Official Bandai product · card-level catalog mapping pending"
                 : catalogOnly
-                ? `${catalogCards.length.toLocaleString()} preview cards · ${cardCount.toLocaleString()} total imported`
-                : `${set.topCards.length} of ${cardCount.toLocaleString()} cards · sorted by average market price`}
+                ? catalogCards.length < cardCount
+                  ? `${catalogCards.length.toLocaleString()} of ${cardCount.toLocaleString()} imported cards`
+                  : `${cardCount.toLocaleString()} imported cards`
+                : `${set.topCards.length} of ${printings.toLocaleString()} printings · sorted by average market price`}
             </div>
           </div>
           {officialPromoProduct && set.officialUrl ? (
@@ -436,7 +455,7 @@ export default function SetDetailClient({
           {catalogOnly ? (
             <CatalogCardsTable cards={catalogCards} gameRouteSlug={gameRouteSlug} setCode={set.code} />
           ) : set.topCards.length === 0 ? (
-            <div className="setd-empty-state">No priced cards in this set yet.</div>
+            <div className="setd-empty-state">No priced printings in this set yet.</div>
           ) : (
             <table className="setd-tc-table">
               <colgroup>
@@ -517,6 +536,28 @@ export default function SetDetailClient({
           )}
         </div>
       </div>
+
+      {!catalogOnly && catalogCards.length > 0 && (
+        <div className="setd-tc-section">
+          <div className="setd-tc-head">
+            <div>
+              <div className="setd-tc-eyebrow">Checklist</div>
+              <div className="setd-tc-title">
+                All Cards in <span>{set.code}</span>
+              </div>
+              <div className="setd-tc-sub">
+                {catalogCards.length.toLocaleString()} of {cardCount.toLocaleString()} imported cards
+              </div>
+            </div>
+            <Link href={`${gamePath(gameRouteSlug, "/catalog")}?set=${set.slug}`} className="setd-tc-link">
+              Open filtered catalog →
+            </Link>
+          </div>
+          <div className="setd-tc-wrap">
+            <CatalogCardsTable cards={catalogCards} gameRouteSlug={gameRouteSlug} setCode={set.code} />
+          </div>
+        </div>
+      )}
     </section>
   );
 }
