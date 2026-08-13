@@ -42,12 +42,12 @@ export const SET_CATEGORY_LABELS: Record<SetCategoryKey, string> = {
 };
 
 export const SET_CATEGORY_SHORT_CODES: Record<SetCategoryKey, string> = {
-  booster: "OP",
-  extra_premium: "EX",
-  starter: "ST",
-  promo_cards: "P",
-  promo_products: "SP",
-  organized: "EV",
+  booster: "BOOST",
+  extra_premium: "EXTRA",
+  starter: "DECK",
+  promo_cards: "CARDS",
+  promo_products: "PRODUCTS",
+  organized: "PLAY",
 };
 
 export function classifySetType(code: string): SetType {

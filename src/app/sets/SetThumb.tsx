@@ -4,12 +4,14 @@ import { useCallback, useRef, useState } from "react";
 import Image from "next/image";
 import { getSetImageUrl } from "./set-images";
 
-type Variant = "table" | "headline" | "category" | "card";
+type Variant = "table" | "headline" | "category" | "index" | "hero" | "card";
 
 const SIZE: Record<Variant, { w: number; h: number; cls: string; placeholderCls: string }> = {
   table:    { w: 52, h: 36, cls: "sv2-thumb",        placeholderCls: "sv2-thumb-placeholder" },
   headline: { w: 64, h: 44, cls: "sets-v2-hl-thumb", placeholderCls: "sets-v2-hl-thumb-placeholder" },
   category: { w: 82, h: 62, cls: "sets-v2-category-thumb", placeholderCls: "sets-v2-category-thumb-placeholder" },
+  index:    { w: 420, h: 180, cls: "sets-v2-category-art", placeholderCls: "sets-v2-category-art-placeholder" },
+  hero:     { w: 150, h: 110, cls: "sets-v2-index-hero-art", placeholderCls: "sets-v2-index-hero-art-placeholder" },
   card:     { w: 320, h: 200, cls: "sets-v2-card-thumb", placeholderCls: "sets-v2-card-thumb-placeholder" },
 };
 
@@ -50,7 +52,7 @@ export default function SetThumb({
   const sz = SIZE[variant];
 
   const showPreview = useCallback(() => {
-    if (variant === "card" || variant === "category" || !imgUrl || !ref.current) return;
+    if (["card", "category", "index", "hero"].includes(variant) || !imgUrl || !ref.current) return;
     const r = ref.current.getBoundingClientRect();
     const PREVIEW_W = 232;
     const PAD = 10;
@@ -91,7 +93,7 @@ export default function SetThumb({
           </span>
         )}
       </span>
-      {variant !== "card" && variant !== "category" && pos && imgUrl && (
+      {!(["card", "category", "index", "hero"] as Variant[]).includes(variant) && pos && imgUrl && (
         <div
           className={`sv2-thumb-preview ${pos.flipLeft ? "flip-left" : ""}`}
           style={{ left: pos.x, top: pos.y }}
