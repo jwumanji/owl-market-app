@@ -1,20 +1,28 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import FastCardImage from "@/components/ui/FastCardImage";
+import MarketCardImage from "@/components/market/MarketCardImage";
 import { DEFAULT_PUBLIC_GAME_ROUTE_SLUG } from "@/lib/game-scope";
 import { gamePath } from "@/lib/game-routes";
+import type { RarityCard, RarityData } from "./rarities-data";
 import {
-  RARITIES as FALLBACK_RARITIES,
-  TOP_5_SLUGS,
-  TIER_2_SLUGS,
-  type RarityCard,
-  type RarityData,
-} from "./rarities-data";
+  cardChange,
+  cardMarketValue,
+  rarityChange,
+  representativeRarityCard,
+  sortRarities,
+  type RaritySort,
+  type RarityTimeframe,
+} from "./rarities-view";
 import "./rarities-page.css";
 
-type RarityViewMode = "list" | "grid";
+const SORT_OPTIONS: Array<{ value: RaritySort; label: string }> = [
+  { value: "index", label: "Total value" },
+  { value: "average", label: "Avg card" },
+  { value: "momentum", label: "Momentum" },
+  { value: "cards", label: "Card count" },
+];
 
 function safeNumber(value: number | string | null | undefined) {
   const parsed = typeof value === "number" ? value : Number(value);
@@ -34,26 +42,11 @@ function rarityClass(rarity: string | null | undefined): string {
   if (r.includes("TREAS") || r === "TR") return "rb-tr";
   if (r.includes("ALT") || r === "AA") return "rb-aa";
   if (r.includes("SUPER") || r === "SR") return "rb-sr";
-  if (r.includes("LEADER")) return "rb-sr";
+  if (r.includes("LEADER") || r === "L") return "rb-sr";
   if (r === "SAR") return "rb-sar";
   if (r === "PROMO") return "rb-promo";
   if (r === "SEALED") return "rb-sealed";
   return "rb-r";
-}
-
-function buildTieredRarities(apiData: RarityData[], fallback: RarityData[], useFallbackOrdering: boolean) {
-  if (!useFallbackOrdering) {
-    const all = apiData;
-    return { top5: all.slice(0, 5), tier2: all.slice(5, 10), all };
-  }
-
-  const lookup = new Map<string, RarityData>();
-  for (const r of apiData) lookup.set(r.slug, r);
-  for (const r of fallback) if (!lookup.has(r.slug)) lookup.set(r.slug, r);
-
-  const top5 = TOP_5_SLUGS.map((s) => lookup.get(s)).filter(Boolean) as RarityData[];
-  const tier2 = TIER_2_SLUGS.map((s) => lookup.get(s)).filter(Boolean) as RarityData[];
-  return { top5, tier2, all: [...top5, ...tier2] };
 }
 
 function gameDisplayName(gameRouteSlug: string) {
@@ -65,7 +58,10 @@ function gameDisplayName(gameRouteSlug: string) {
     .join(" ");
 }
 
-function formatCurrency(value: number | string | null | undefined, options: { compact?: boolean; decimals?: number } = {}) {
+function formatCurrency(
+  value: number | string | null | undefined,
+  options: { compact?: boolean; decimals?: number } = {},
+) {
   const amount = safeNumber(value);
   if (amount <= 0) return "—";
   return new Intl.NumberFormat("en-US", {
@@ -101,206 +97,212 @@ function cardHref(card: RarityCard, catalogOnly: boolean, gameRouteSlug: string)
   return undefined;
 }
 
-function ViewIcon({ type }: { type: RarityViewMode }) {
-  return (
-    <span className={`rar-view-icon ${type}`} aria-hidden="true">
-      <span />
-      <span />
-      <span />
-      <span />
-    </span>
-  );
-}
-
-function RarityPerformanceCard({
+function RarityIndexCard({
   rarity,
   rank,
   active,
+  sort,
+  timeframe,
   onSelect,
 }: {
   rarity: RarityData;
   rank: number;
   active: boolean;
-  onSelect: (slug: string) => void;
+  sort: RaritySort;
+  timeframe: RarityTimeframe;
+  onSelect: (slug: string, focusDetail?: boolean) => void;
 }) {
   const catalogOnly = rarity.pricingStatus === "catalog_only";
-  const cardCount = safeNumber(rarity.cardCount);
+  const topCard = representativeRarityCard(rarity);
+  const topCardImage = topCard?.imagePreview ?? topCard?.imageSmall ?? null;
+  const movement = rarityChange(rarity, timeframe);
+  const metrics: Record<RaritySort, { label: string; value: string; tone?: string }> = {
+    index: {
+      label: catalogOnly ? "Catalog coverage" : "Total value",
+      value: catalogOnly
+        ? `${formatCount(safeNumber(rarity.cardCount))} cards`
+        : formatCurrency(rarity.indexValue, { compact: true }),
+    },
+    average: {
+      label: "Average card",
+      value: catalogOnly ? "—" : formatCurrency(rarity.avgCardPrice),
+    },
+    momentum: {
+      label: `${timeframe.toUpperCase()} movement`,
+      value: catalogOnly ? "—" : formatChange(movement),
+      tone: catalogOnly ? "flat" : changeClass(movement),
+    },
+    cards: {
+      label: "Cards indexed",
+      value: formatCount(safeNumber(rarity.cardCount)),
+    },
+  };
+  const primaryMetric = metrics[sort];
+  const cardCountLabel = `${formatCount(safeNumber(rarity.cardCount))} cards`;
+  const categoryValueLabel = catalogOnly
+    ? "Catalog only"
+    : `${formatCurrency(rarity.indexValue, { compact: true })} total`;
+  const averageLabel = catalogOnly ? "No pricing" : `${formatCurrency(rarity.avgCardPrice)} avg`;
+  const metaLeft = sort === "cards" ? averageLabel : cardCountLabel;
+  const metaRight = sort === "momentum" ? categoryValueLabel : formatChange(movement);
+  const metaTone = sort === "momentum" || catalogOnly ? "flat" : changeClass(movement);
 
   return (
     <button
       type="button"
-      className={`rar-rarity-card${active ? " active" : ""}`}
+      className={`rar-index-card${active ? " active" : ""}`}
       style={{ ["--rar-card-color" as string]: rarity.color || "var(--gold)" }}
-      onClick={() => onSelect(rarity.slug)}
+      aria-label={`Rank ${rank}, ${rarity.name}. Top card ${topCard?.name ?? "unavailable"}. ${primaryMetric.label}: ${primaryMetric.value}.${active ? " Currently selected." : ""}`}
+      aria-controls="rarity-detail"
+      aria-pressed={active}
+      onClick={(event) => onSelect(rarity.slug, event.detail === 0)}
     >
-      <div className="rar-card-topline">
-        <span className="rank-n">#{rank}</span>
+      <div className="rar-index-card-head">
+        <span className="rar-index-rank">
+          {active ? <span className="rar-index-selected-mark" aria-hidden="true">✓</span> : null}
+          #{rank}
+        </span>
+        <span className="rar-index-name" title={rarity.name}>{rarity.name}</span>
         <span className={`rb ${rarityClass(rarity.code)}`}>{rarity.code}</span>
       </div>
-      <div className="rar-card-name">{rarity.name}</div>
-      <div className="rar-card-sub">{catalogOnly ? "Catalog only" : rarity.subtitle}</div>
-      <div className="rar-card-value">{catalogOnly ? "—" : formatCurrency(rarity.indexValue, { compact: true })}</div>
-      <div className="rar-card-metrics">
-        <div>
-          <span>Avg</span>
-          <strong>{catalogOnly ? "—" : formatCurrency(rarity.avgCardPrice)}</strong>
+
+      <div className="rar-index-art">
+        <MarketCardImage
+          alt=""
+          className="rar-index-image"
+          fallbackTimeoutMs={0}
+          fetchPriority={rank <= 2 ? "high" : "low"}
+          height={168}
+          imageUrl={topCardImage}
+          imageUrlPreview={topCard?.imagePreview ?? null}
+          imageUrlSmall={topCard?.imageSmall ?? null}
+          loading={rank <= 2 ? "eager" : "lazy"}
+          sourceSize="display"
+          width={280}
+        />
+      </div>
+
+      <div className="rar-index-card-body">
+        <div className="rar-index-leader">
+          <span className="rar-index-leader-label">Top card</span>
+          <strong title={topCard?.name}>{topCard?.name ?? "Preview unavailable"}</strong>
         </div>
-        <div>
-          <span>Cards</span>
-          <strong>{formatCount(cardCount)}</strong>
+
+        <div className="rar-index-primary">
+          <span>{primaryMetric.label}</span>
+          <strong className={primaryMetric.tone}>{primaryMetric.value}</strong>
         </div>
-        <div>
-          <span>7D</span>
-          <strong className={changeClass(rarity.chg7d)}>{catalogOnly ? "—" : formatChange(rarity.chg7d)}</strong>
-        </div>
-        <div>
-          <span>30D</span>
-          <strong className={changeClass(rarity.chg30d)}>{catalogOnly ? "—" : formatChange(rarity.chg30d)}</strong>
+
+        <div className="rar-index-meta">
+          <span>{metaLeft}</span>
+          <strong className={metaTone}>{metaRight}</strong>
         </div>
       </div>
     </button>
   );
 }
 
-function RarityPerformanceTable({
+function RarityIndex({
   rows,
   activeSlug,
+  sort,
+  timeframe,
   onSelect,
-  viewMode,
-  onViewModeChange,
+  onSortChange,
+  onTimeframeChange,
 }: {
   rows: RarityData[];
   activeSlug: string;
-  onSelect: (slug: string) => void;
-  viewMode: RarityViewMode;
-  onViewModeChange: (mode: RarityViewMode) => void;
+  sort: RaritySort;
+  timeframe: RarityTimeframe;
+  onSelect: (slug: string, focusDetail?: boolean) => void;
+  onSortChange: (sort: RaritySort) => void;
+  onTimeframeChange: (timeframe: RarityTimeframe) => void;
 }) {
-  const rankedRows = [...rows].sort((a, b) => {
-    const averageA = safeNumber(a.avgCardPrice);
-    const averageB = safeNumber(b.avgCardPrice);
-    const pricedA = averageA > 0 ? 1 : 0;
-    const pricedB = averageB > 0 ? 1 : 0;
-    if (pricedA !== pricedB) return pricedB - pricedA;
-    if (averageA !== averageB) return averageB - averageA;
-    return safeNumber(b.indexValue) - safeNumber(a.indexValue);
-  });
+  const sortDescription = sort === "index"
+    ? "Ranked by the combined market value of priced cards"
+    : sort === "average"
+      ? "Ranked by average priced-card value"
+      : sort === "momentum"
+        ? `Ranked by ${timeframe.toUpperCase()} category movement`
+        : "Ranked by the number of cards in each category";
 
   return (
-    <section className="rar-panel rar-performance-panel">
-      <div className="rar-panel-head">
+    <section className="rar-index-section" aria-labelledby="rarity-index-heading">
+      <div className="rar-section-head">
         <div>
-          <div className="section-title">Rarity Performance</div>
-          <div className="section-sub">Ranked by average card value · Compare count and growth across rarity groups</div>
+          <div className="rar-section-kicker">Compare the market</div>
+          <h2 className="rar-section-title" id="rarity-index-heading">
+            Rarity <em>index</em>
+          </h2>
+          <p className="rar-section-sub" aria-live="polite" aria-atomic="true">
+            {sortDescription}. Select a rarity to explore its leaders.
+          </p>
         </div>
-        <div className="rar-panel-controls">
-          <div className="rar-view-toggle" aria-label="Rarity display mode">
-            <button
-              type="button"
-              className={viewMode === "list" ? "active" : undefined}
-              aria-label="List view"
-              aria-pressed={viewMode === "list"}
-              title="List view"
-              onClick={() => onViewModeChange("list")}
-            >
-              <ViewIcon type="list" />
-            </button>
-            <button
-              type="button"
-              className={viewMode === "grid" ? "active" : undefined}
-              aria-label="Card view"
-              aria-pressed={viewMode === "grid"}
-              title="Card view"
-              onClick={() => onViewModeChange("grid")}
-            >
-              <ViewIcon type="grid" />
-            </button>
-          </div>
-          <div className="rar-timeframe-pills" aria-label="Timeframe options">
-            <span>24H</span>
-            <span className="active">7D</span>
-            <span>30D</span>
-            <span>90D</span>
-          </div>
-        </div>
-      </div>
 
-      {viewMode === "list" ? (
-      <div className="rar-table-wrap">
-        <table className="rar-performance-table">
-          <colgroup>
-            <col className="rar-col-rank" />
-            <col className="rar-col-rarity" />
-            <col className="rar-col-index" />
-            <col className="rar-col-avg" />
-            <col className="rar-col-cards" />
-            <col className="rar-col-change" />
-            <col className="rar-col-change" />
-          </colgroup>
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Rarity</th>
-              <th className="r">Index Value</th>
-              <th className="r">Avg Card</th>
-              <th className="r">Cards</th>
-              <th className="r">7D</th>
-              <th className="r">30D</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rankedRows.map((rarity, index) => {
-              const active = rarity.slug === activeSlug;
-              const catalogOnly = rarity.pricingStatus === "catalog_only";
-              const cardCount = safeNumber(rarity.cardCount);
-
-              return (
-                <tr
-                  key={rarity.slug}
-                  className={active ? "active" : undefined}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelect(rarity.slug)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      onSelect(rarity.slug);
-                    }
-                  }}
+        <div className="rar-filter-toolbar" aria-label="Rarity index controls">
+          <div className="rar-filter-group rar-filter-rank-buttons">
+            <span className="rar-filter-label">Rank by</span>
+            <div className="rar-filter-pills" role="group" aria-label="Rank rarities by">
+              {SORT_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  className={sort === option.value ? "active" : undefined}
+                  aria-pressed={sort === option.value}
+                  onClick={() => onSortChange(option.value)}
                 >
-                  <td className="rank-n">{index + 1}</td>
-                  <td>
-                    <div className="rar-rarity-cell">
-                      <span className={`rb ${rarityClass(rarity.code)}`}>{rarity.code}</span>
-                      <div>
-                        <div className="rar-rarity-name">{rarity.name}</div>
-                        <div className="rar-rarity-sub">{catalogOnly ? "Catalog only" : rarity.subtitle}</div>
-                      </div>
-                    </div>
-                  </td>
-                  <td className="r rar-num">{catalogOnly ? "—" : formatCurrency(rarity.indexValue, { compact: true })}</td>
-                  <td className="r rar-num">{catalogOnly ? "—" : formatCurrency(rarity.avgCardPrice)}</td>
-                  <td className="r rar-num">{formatCount(cardCount)}</td>
-                  <td className={`r rar-change ${changeClass(rarity.chg7d)}`}>{catalogOnly ? "—" : formatChange(rarity.chg7d)}</td>
-                  <td className={`r rar-change ${changeClass(rarity.chg30d)}`}>{catalogOnly ? "—" : formatChange(rarity.chg30d)}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-      ) : (
-        <div className="rar-performance-grid">
-          {rankedRows.map((rarity, index) => (
-            <RarityPerformanceCard
-              key={rarity.slug}
-              rarity={rarity}
-              rank={index + 1}
-              active={rarity.slug === activeSlug}
-              onSelect={onSelect}
-            />
-          ))}
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <label className="rar-filter-group rar-filter-mobile">
+            <span className="rar-filter-label">Rank by</span>
+            <span className="rar-filter-select-shell">
+              <select
+                aria-label="Rank rarities by"
+                value={sort}
+                onChange={(event) => onSortChange(event.target.value as RaritySort)}
+              >
+                {SORT_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </select>
+            </span>
+          </label>
+          <div className="rar-filter-group compact">
+            <span className="rar-filter-label">Change period</span>
+            <div className="rar-filter-pills" role="group" aria-label="Rarity movement timeframe">
+              {(["7d", "30d"] as const).map((period) => (
+                <button
+                  key={period}
+                  type="button"
+                  className={timeframe === period ? "active" : undefined}
+                  aria-pressed={timeframe === period}
+                  onClick={() => onTimeframeChange(period)}
+                >
+                  {period.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
-      )}
+      </div>
+
+      <div className="rar-index-grid">
+        {rows.map((rarity, index) => (
+          <RarityIndexCard
+            key={rarity.slug}
+            rarity={rarity}
+            rank={index + 1}
+            active={rarity.slug === activeSlug}
+            sort={sort}
+            timeframe={timeframe}
+            onSelect={onSelect}
+          />
+        ))}
+      </div>
     </section>
   );
 }
@@ -309,92 +311,122 @@ function SelectedRarityHero({ rarity }: { rarity: RarityData }) {
   const catalogOnly = rarity.pricingStatus === "catalog_only";
   const indexValue = safeNumber(rarity.indexValue);
   const hasPricing = indexValue > 0 && !catalogOnly;
-  const cardCount = safeNumber(rarity.cardCount);
 
   return (
-    <section className="rar-index-hero" style={{ ["--rar-color" as string]: rarity.color || "var(--gold)", ["--rar-glow" as string]: rarity.colorD || "rgba(232,160,32,0.18)" }}>
-      <div className="rar-index-main">
-        <div className="rar-index-label">
+    <section
+      className="rar-selected-hero"
+      style={{
+        ["--rar-color" as string]: rarity.color || "var(--gold)",
+        ["--rar-glow" as string]: rarity.colorD || "rgba(232,160,32,0.18)",
+      }}
+      aria-labelledby="selected-rarity-heading"
+    >
+      <div className="rar-selected-copy">
+        <div className="rar-selected-kicker">Selected rarity</div>
+        <div className="rar-selected-title-row">
           <span className={`rb ${rarityClass(rarity.code)}`}>{rarity.code}</span>
-          <span>{rarity.name} Index Value</span>
+          <h2 id="selected-rarity-heading" tabIndex={-1}>{rarity.name}</h2>
         </div>
-        <div className="rar-index-value">{hasPricing ? formatCurrency(indexValue, { decimals: 2 }) : "—"}</div>
-        <div className="rar-index-sub">{rarity.subtitle}</div>
+        <p>{rarity.subtitle}</p>
+        <div className="rar-selected-value-label">Total index value</div>
+        <div className="rar-selected-value">{hasPricing ? formatCurrency(indexValue, { decimals: 2 }) : "—"}</div>
       </div>
-      <div className="rar-index-metrics">
-        <div className="rar-metric-card">
-          <span>Avg Card</span>
+
+      <div className="rar-selected-metrics">
+        <div>
+          <span>Average card</span>
           <strong>{hasPricing ? formatCurrency(rarity.avgCardPrice) : "—"}</strong>
         </div>
-        <div className="rar-metric-card">
-          <span>7D</span>
+        <div>
+          <span>Cards tracked</span>
+          <strong>{formatCount(safeNumber(rarity.cardCount))}</strong>
+        </div>
+        <div>
+          <span>7D movement</span>
           <strong className={changeClass(rarity.chg7d)}>{hasPricing ? formatChange(rarity.chg7d) : "—"}</strong>
         </div>
-        <div className="rar-metric-card">
-          <span>30D</span>
+        <div>
+          <span>30D movement</span>
           <strong className={changeClass(rarity.chg30d)}>{hasPricing ? formatChange(rarity.chg30d) : "—"}</strong>
-        </div>
-        <div className="rar-metric-card">
-          <span>Cards</span>
-          <strong>{formatCount(cardCount)}</strong>
         </div>
       </div>
     </section>
   );
 }
 
-function FeaturedCard({
+function TopCard({
   card,
   index,
   rarity,
   catalogOnly,
+  timeframe,
   gameRouteSlug,
 }: {
   card: RarityCard;
   index: number;
   rarity: RarityData;
   catalogOnly: boolean;
+  timeframe: RarityTimeframe;
   gameRouteSlug: string;
 }) {
   const href = cardHref(card, catalogOnly, gameRouteSlug);
   const indexValue = safeNumber(rarity.indexValue);
-  const share = indexValue > 0 ? (safeNumber(card.avg) / indexValue) * 100 : 0;
+  const marketValue = cardMarketValue(card);
+  const share = indexValue > 0 ? (marketValue / indexValue) * 100 : 0;
+  const movement = cardChange(card, timeframe);
   const content = (
     <>
-      <div className="rar-feature-top">
-        <span>#{index + 1} highest value</span>
+      <div className="rar-top-card-head">
+        <span className="rar-top-card-rank">#{index + 1}</span>
         <span className={`rb ${rarityClass(card.rarity)}`}>{card.rarity}</span>
       </div>
-      <div className="rar-feature-main">
-        {card.imageSmall ? (
-          <FastCardImage src={card.imageSmall} alt="" className="rar-feature-img" width={56} height={78} sizes="56px" loading="lazy" fetchPriority="low" />
-        ) : (
-          <span className="rar-feature-placeholder" />
-        )}
-        <div className="rar-feature-copy">
-          <div className="rar-feature-name">{card.name}</div>
-          <span className="card-set-tag">{card.set}</span>
-        </div>
+      <div className="rar-top-card-art">
+        <MarketCardImage
+          alt={`${card.name} card art`}
+          className="rar-top-card-image"
+          fallbackTimeoutMs={0}
+          fetchPriority={index < 2 ? "high" : "low"}
+          height={350}
+          imageUrl={card.imagePreview ?? card.imageSmall ?? null}
+          imageUrlPreview={card.imagePreview ?? null}
+          imageUrlSmall={card.imageSmall ?? null}
+          loading={index < 2 ? "eager" : "lazy"}
+          sourceSize="display"
+          width={250}
+        />
       </div>
-      <div className="rar-feature-bottom">
-        <div>
-          <div className="rar-feature-price">{catalogOnly ? "—" : formatCurrency(card.avg)}</div>
-          <div className="rar-feature-share">{share > 0 ? `${share.toFixed(1)}% of ${rarity.code} index` : "Catalog preview"}</div>
+      <div className="rar-top-card-body">
+        <div className="rar-top-card-name" title={card.name}>{card.name}</div>
+        <div className="rar-top-card-meta">
+          <span>{card.set || "Set pending"}</span>
+          <span>{rarity.name}</span>
         </div>
-        <span className={`rar-change ${changeClass(card.chg30d)}`}>{catalogOnly ? "—" : formatChange(card.chg30d)}</span>
+        <div className="rar-top-card-stats">
+          <div>
+            <span>Market value</span>
+            <strong>{catalogOnly ? "—" : formatCurrency(marketValue, { compact: marketValue >= 10_000 })}</strong>
+          </div>
+          <div className={`rar-top-card-change ${changeClass(movement)}`}>
+            <span>{timeframe.toUpperCase()}</span>
+            <strong>{catalogOnly ? "—" : formatChange(movement)}</strong>
+          </div>
+        </div>
+        <div className="rar-top-card-share">
+          {share > 0 ? `${share.toFixed(1)}% of the ${rarity.code} index` : "Catalog preview"}
+        </div>
       </div>
     </>
   );
 
   if (href) {
     return (
-      <Link href={href} className="rar-feature-card" prefetch={false}>
+      <Link href={href} className="rar-top-card" prefetch={false}>
         {content}
       </Link>
     );
   }
 
-  return <div className="rar-feature-card">{content}</div>;
+  return <div className="rar-top-card">{content}</div>;
 }
 
 function FullRankingTable({
@@ -426,7 +458,7 @@ function FullRankingTable({
             <th>#</th>
             <th>Card</th>
             <th>Rarity</th>
-            <th className="r">Avg Price</th>
+            <th className="r">Market</th>
             <th className="r">TCGPlayer</th>
             <th className="r">24H</th>
             <th className="r">7D</th>
@@ -434,19 +466,25 @@ function FullRankingTable({
           </tr>
         </thead>
         <tbody>
-          {cards.map((card, i) => {
+          {cards.map((card, index) => {
             const href = cardHref(card, catalogOnly, gameRouteSlug);
             return (
-              <tr key={`${card.name}-${i}`} className={href ? "tr-link" : undefined}>
-                <td className="rank-n">{i + 1}</td>
+              <tr key={`${card.cardId ?? card.cardImageId ?? card.name}-${index}`}>
+                <td className="rank-n">{index + 1}</td>
                 <td>
                   <div className="card-cell">
-                    {card.imageSmall ? (
-                      <FastCardImage src={card.imageSmall} alt="" className="card-thumb" width={28} height={38} sizes="28px" loading="lazy" fetchPriority="low" />
-                    ) : (
-                      <span className="card-art" />
-                    )}
-                    <div style={{ minWidth: 0 }}>
+                    <MarketCardImage
+                      alt={`${card.name} card art`}
+                      className="rar-ranking-thumb"
+                      fallbackTimeoutMs={0}
+                      height={44}
+                      imageUrl={card.imagePreview ?? card.imageSmall ?? null}
+                      imageUrlPreview={card.imagePreview ?? null}
+                      imageUrlSmall={card.imageSmall ?? null}
+                      sourceSize="thumbnail"
+                      width={32}
+                    />
+                    <div className="rar-ranking-identity">
                       {href ? (
                         <Link href={href} className="rar-card-name-link" prefetch={false}>
                           {card.name}
@@ -454,16 +492,12 @@ function FullRankingTable({
                       ) : (
                         <div className="card-name">{card.name}</div>
                       )}
-                      <div className="rar-card-meta">
-                        <span className="card-set-tag">{card.set}</span>
-                      </div>
+                      <span className="card-set-tag">{card.set}</span>
                     </div>
                   </div>
                 </td>
-                <td>
-                  <span className={`rb ${rarityClass(card.rarity)}`}>{card.rarity}</span>
-                </td>
-                <td className="price-r">{catalogOnly ? "—" : formatCurrency(card.avg)}</td>
+                <td><span className={`rb ${rarityClass(card.rarity)}`}>{card.rarity}</span></td>
+                <td className="price-r">{catalogOnly ? "—" : formatCurrency(cardMarketValue(card))}</td>
                 <td className="price-r">{catalogOnly ? "—" : formatCurrency(card.tcg)}</td>
                 <td className={`chg-r ${changeClass(card.chg1d)}`}>{catalogOnly ? "—" : formatChange(card.chg1d)}</td>
                 <td className={`chg-r ${changeClass(card.chg7d)}`}>{catalogOnly ? "—" : formatChange(card.chg7d)}</td>
@@ -480,68 +514,59 @@ function FullRankingTable({
 function SelectedRarityCards({
   rarity,
   gameRouteSlug,
+  timeframe,
   showFullRanking,
   onToggleFullRanking,
 }: {
   rarity: RarityData;
   gameRouteSlug: string;
+  timeframe: RarityTimeframe;
   showFullRanking: boolean;
   onToggleFullRanking: () => void;
 }) {
   const catalogOnly = rarity.pricingStatus === "catalog_only";
   const topCards = safeCards(rarity);
-  const featuredCards = topCards.slice(0, 3);
+  const featuredCards = topCards.slice(0, 5);
 
   return (
-    <section className="rar-panel rar-top-cards-panel">
-      <div className="rar-panel-head">
+    <section className="rar-top-cards-section" aria-labelledby="rarity-top-cards-heading">
+      <div className="rar-section-head rar-top-cards-head">
         <div>
-          <div className="section-title">
-            Top Cards <span>Within {rarity.name}</span>
-          </div>
-          <div className="section-sub">
+          <div className="rar-section-kicker">Ranked by market value</div>
+          <h2 className="rar-section-title" id="rarity-top-cards-heading">
+            Top <em>cards</em>
+          </h2>
+          <p className="rar-section-sub">
             {featuredCards.length > 0
-              ? `Showing the top ${featuredCards.length} ${rarity.code} cards by average market price`
-              : "No card ranking data is available yet"}
-          </div>
+              ? `The leading ${rarity.name} cards, with ${timeframe.toUpperCase()} movement and share of the category.`
+              : `No card ranking is available for ${rarity.name} yet.`}
+          </p>
         </div>
-        <Link href={gamePath(gameRouteSlug, catalogOnly ? "/catalog" : "/markets")} className="section-action">
-          Open {catalogOnly ? "catalog" : "markets"} &rarr;
+        <Link href={gamePath(gameRouteSlug, catalogOnly ? "/catalog" : "/markets")} className="rar-section-action">
+          Open {catalogOnly ? "catalog" : "markets"} <span aria-hidden="true">→</span>
         </Link>
       </div>
 
       {featuredCards.length > 0 ? (
         <>
-          <div className="rar-feature-grid">
+          <div className="rar-top-card-grid">
             {featuredCards.map((card, index) => (
-              <FeaturedCard
-                key={`${card.name}-${index}`}
+              <TopCard
+                key={`${card.cardId ?? card.cardImageId ?? card.name}-${index}`}
                 card={card}
                 index={index}
                 rarity={rarity}
                 catalogOnly={catalogOnly}
+                timeframe={timeframe}
                 gameRouteSlug={gameRouteSlug}
               />
             ))}
           </div>
 
-          {topCards.length > 3 && !showFullRanking ? (
-            <div className="rar-ranking-preview">
-              {topCards.slice(3, 6).map((card, index) => (
-                <div className="rar-preview-row" key={`${card.name}-${index}`}>
-                  <span className="rank-n">{index + 4}</span>
-                  <span className="rar-preview-name">{card.name}</span>
-                  <span className="rar-num">{catalogOnly ? "—" : formatCurrency(card.avg)}</span>
-                  <span className={`rar-change ${changeClass(card.chg30d)}`}>{catalogOnly ? "—" : formatChange(card.chg30d)}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          {topCards.length > 3 ? (
+          {topCards.length > 5 ? (
             <div className="rar-ranking-actions">
               <button type="button" className="rar-see-all-btn" onClick={onToggleFullRanking}>
-                {showFullRanking ? "Hide Full Ranking" : `View Full Ranking (${topCards.length} cards)`}
+                {showFullRanking ? "Hide full ranking" : `View full top ${topCards.length}`}
               </button>
             </div>
           ) : null}
@@ -566,66 +591,87 @@ export default function RaritiesClient({
   initialRarities: RarityData[];
   gameRouteSlug: string;
 }) {
-  const isDefaultGame = gameRouteSlug === DEFAULT_PUBLIC_GAME_ROUTE_SLUG;
+  const [sort, setSort] = useState<RaritySort>("index");
+  const [timeframe, setTimeframe] = useState<RarityTimeframe>("30d");
   const [activeRarity, setActiveRarity] = useState<string>(() =>
-    isDefaultGame ? TOP_5_SLUGS[0] : initialRarities[0]?.slug ?? TOP_5_SLUGS[0]
+    sortRarities(initialRarities, "index", "30d")[0]?.slug ?? "",
   );
-  const [rarityViewMode, setRarityViewMode] = useState<RarityViewMode>("grid");
   const [showFullRanking, setShowFullRanking] = useState(false);
+  const detailRef = useRef<HTMLDivElement>(null);
 
-  const { top5, all } = buildTieredRarities(initialRarities, FALLBACK_RARITIES, isDefaultGame);
-  const active = all.find((x) => x.slug === activeRarity) || top5[0];
-  // Parity with the pre-SSR page: a game whose loader returned no rarities kept
-  // showing the "Loading live data..." subline alongside the empty-state notice.
-  const showEmpty = !isDefaultGame && all.length === 0;
+  const rankedRarities = useMemo(
+    () => sortRarities(initialRarities, sort, timeframe),
+    [initialRarities, sort, timeframe],
+  );
+  const active = initialRarities.find((rarity) => rarity.slug === activeRarity) ?? rankedRarities[0];
+  const showEmpty = initialRarities.length === 0;
+  const totalCards = initialRarities.reduce((sum, rarity) => sum + safeNumber(rarity.cardCount), 0);
+  const rankedCards = initialRarities.reduce((sum, rarity) => sum + safeCards(rarity).length, 0);
 
-  const selectRarity = useCallback((slug: string) => {
+  const selectRarity = useCallback((slug: string, focusDetail = false) => {
     setActiveRarity(slug);
     setShowFullRanking(false);
+    window.requestAnimationFrame(() => {
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      detailRef.current?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+      if (focusDetail) {
+        detailRef.current?.querySelector<HTMLElement>("#selected-rarity-heading")?.focus({ preventScroll: true });
+      }
+    });
   }, []);
 
   return (
     <section className="rar-page">
-      <div className="breadcrumb">
-        <Link href="/" prefetch={false}>Moon Market</Link>
-        <span className="bsep"> &rsaquo; </span>
-        <span style={{ color: "var(--ink)" }}>Rarities</span>
-      </div>
-      <div className="ph-eyebrow">{gameDisplayName(gameRouteSlug)}</div>
-      <div className="ph-title">
-        Rarity <span>Index</span>
-      </div>
-      <div className="ph-sub">
-        {showEmpty
-          ? "Loading live data..."
-          : `${all.length} categories tracked · Compare rarity growth · Drill into top cards`}
-      </div>
+      <section className="rar-page-hero" aria-labelledby="rarity-page-heading">
+        <div className="breadcrumb rar-breadcrumb">
+          <Link href="/" prefetch={false}>Moon Market</Link>
+          <span className="bsep"> &rsaquo; </span>
+          <span>Rarities</span>
+        </div>
+        <div className="rar-page-hero-grid">
+          <div className="rar-page-heading">
+            <div className="rar-page-eyebrow">{gameDisplayName(gameRouteSlug)}</div>
+            <h1 id="rarity-page-heading">Rarity <em>Index</em></h1>
+            <p>See which rarity groups hold the most market value, then open any category to find its leading cards.</p>
+          </div>
+          {!showEmpty ? (
+            <div className="rar-page-stats" aria-label="Rarity market coverage">
+              <div><strong>{formatCount(initialRarities.length)}</strong><span>Categories</span></div>
+              <div><strong>{formatCount(totalCards)}</strong><span>Cards indexed</span></div>
+              <div><strong>{formatCount(rankedCards)}</strong><span>Ranked leaders</span></div>
+            </div>
+          ) : null}
+        </div>
+      </section>
 
       {showEmpty ? (
-        <div className="rar-coming-soon">
-          <p>
-            No rarity taxonomy is available for <strong>{gameDisplayName(gameRouteSlug)}</strong> yet.
-          </p>
-          <Link href={gamePath(gameRouteSlug, "/catalog")} className="section-action">
-            Open catalog &rarr;
+        <div className="rar-coming-soon rar-empty-state">
+          <p>No rarity taxonomy is available for <strong>{gameDisplayName(gameRouteSlug)}</strong> yet.</p>
+          <Link href={gamePath(gameRouteSlug, "/catalog")} className="rar-section-action">
+            Open catalog <span aria-hidden="true">→</span>
           </Link>
         </div>
       ) : active ? (
         <>
-          <RarityPerformanceTable
-            rows={all}
+          <RarityIndex
+            rows={rankedRarities}
             activeSlug={active.slug}
+            sort={sort}
+            timeframe={timeframe}
             onSelect={selectRarity}
-            viewMode={rarityViewMode}
-            onViewModeChange={setRarityViewMode}
+            onSortChange={setSort}
+            onTimeframeChange={setTimeframe}
           />
-          <SelectedRarityHero rarity={active} />
-          <SelectedRarityCards
-            rarity={active}
-            gameRouteSlug={gameRouteSlug}
-            showFullRanking={showFullRanking}
-            onToggleFullRanking={() => setShowFullRanking((value) => !value)}
-          />
+          <div ref={detailRef} id="rarity-detail" className="rar-detail-flow">
+            <SelectedRarityHero rarity={active} />
+            <SelectedRarityCards
+              rarity={active}
+              gameRouteSlug={gameRouteSlug}
+              timeframe={timeframe}
+              showFullRanking={showFullRanking}
+              onToggleFullRanking={() => setShowFullRanking((value) => !value)}
+            />
+          </div>
         </>
       ) : null}
     </section>
