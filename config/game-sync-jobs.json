@@ -39,7 +39,9 @@
       "provider": "justtcg",
       "kind": "pricing",
       "path": "/api/sync/justtcg?game=lorcana",
-      "schedules": ["45 */6 * * *"]
+      "schedules": ["45 */6 * * *"],
+      "enabled": false,
+      "activation_gate": "manual_reenable_after_cost_and_publication_review"
     },
     {
       "id": "one_piece.justtcg.price_history",

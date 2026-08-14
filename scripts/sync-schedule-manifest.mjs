@@ -35,8 +35,13 @@ for (const job of manifest.jobs ?? []) {
   if (!Array.isArray(job.schedules) || job.schedules.length === 0) {
     errors.push(job.id + " has no schedules");
   }
-  for (const schedule of job.schedules ?? []) {
-    declaredCrons.push({ path: job.path, schedule });
+  if (job.enabled === false && !String(job.activation_gate ?? "").trim()) {
+    errors.push(job.id + " is disabled without an activation_gate");
+  }
+  if (job.enabled !== false) {
+    for (const schedule of job.schedules ?? []) {
+      declaredCrons.push({ path: job.path, schedule });
+    }
   }
 }
 
