@@ -1,183 +1,581 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState, type CSSProperties } from "react";
 import { gamePath } from "@/lib/game-routes";
-import { hasLiveSetPricing, hasSetPricing, type SetData } from "./sets-data";
+import {
+  SET_CATEGORY_ORDER,
+  SET_CATEGORY_SHORT_CODES,
+  SET_TYPE_LABELS,
+  categoryForSet,
+  categoryLabel,
+  classifySetType,
+  type SetCategoryKey,
+} from "./set-taxonomy";
+import type { SetData, SetIndexHistoryPoint } from "./sets-data";
 import SetThumb from "./SetThumb";
 import "./sets.css";
 
-type SortKey = "rank" | "code" | "name" | "price" | "chg1d" | "chg7d" | "chg30d" | "cards";
+type SortKey = "price" | "chg7d" | "chg30d" | "uniqueCards" | "code" | "name";
 type SortDir = "asc" | "desc";
-type SetType = NonNullable<SetData["type"]>;
-type TypeFilter = "all" | "promo_products" | SetType;
-type ListedTypeFilter = Exclude<TypeFilter, "all">;
+type CategoryFilter = "all" | SetCategoryKey;
 
-const PROMO_PRODUCT_TYPES: SetType[] = ["anniversary", "collection", "special"];
-const SET_ROWS_PER_PAGE = 40;
-
-const TYPE_LABELS: Record<SetType, string> = {
-  op: "Booster",
-  eb: "Extra Booster",
-  prb: "Premium",
-  st: "Starter Deck",
-  promo: "Promo Cards",
-  anniversary: "Anniversary",
-  collection: "Card Collection",
-  special: "Special Set",
-  main: "Main",
-  organized: "Organized Play",
-  judge: "Judge",
+type CategorySummary = {
+  key: SetCategoryKey;
+  label: string;
+  members: SetData[];
+  liveMembers: SetData[];
+  leader: SetData;
+  value: number;
+  change7d: number | null;
+  change30d: number | null;
+  uniqueCards: number;
+  printings: number;
+  pricedPrintings: number;
+  unknownCounts: number;
+  history: SetIndexHistoryPoint[];
+  color: string;
 };
 
-const TYPE_ORDER: ListedTypeFilter[] = ["op", "eb", "prb", "main", "st", "promo_products", "anniversary", "collection", "special", "promo", "organized", "judge"];
+type IndexCardSummary = Omit<CategorySummary, "key"> & {
+  key: CategoryFilter;
+  shortCode: string;
+};
 
-function typeFilterLabel(type: TypeFilter) {
-  if (type === "all") return "All";
-  if (type === "promo_products") return "Promo";
-  return TYPE_LABELS[type];
+type CategoryRow = {
+  summary: CategorySummary;
+  members: SetData[];
+  visibleMembers: SetData[];
+  filtered: boolean;
+};
+
+const CATEGORY_COLORS: Record<SetCategoryKey, string> = {
+  booster: "#E89512",
+  extra_premium: "#8A63D2",
+  starter: "#1F6F9F",
+  promo_cards: "#D95D96",
+  promo_products: "#D9633B",
+  organized: "#2D9961",
+};
+
+const CATEGORY_DESCRIPTIONS: Record<SetCategoryKey, string> = {
+  booster: "Core booster releases ranked within their own market index.",
+  extra_premium: "Extra and premium releases with concentrated collector value.",
+  starter: "Preconstructed decks and their complete singles-basket value.",
+  promo_cards: "Promotion-card pools tracked as their own release family.",
+  promo_products: "Official collections and special products with catalog coverage.",
+  organized: "Tournament and organized-play releases tracked separately.",
+};
+
+function finiteNumber(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function classify(code: string): SetType {
-  if (["OGN", "SFD", "UNL"].includes(code)) return "main";
-  if (code === "OGS") return "st";
-  if (code === "OPP") return "organized";
-  if (code === "JDG") return "judge";
-  if (code === "P" || code === "N") return "promo";
-  if (code.startsWith("PRB")) return "prb";
-  if (code.startsWith("OP")) return "op";
-  if (code.startsWith("EB")) return "eb";
-  if (code.startsWith("ST")) return "st";
-  return "promo";
+function fmtUsd(value: number | null | undefined) {
+  const number = finiteNumber(value);
+  if (number == null) return "—";
+  return `$${number.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-function fmtUsd(v: number) {
-  return `$${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+function fmtPct(value: number | null | undefined) {
+  const number = finiteNumber(value);
+  if (number == null) return "—";
+  const rendered = Math.abs(number).toLocaleString("en-US", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+  return `${number > 0 ? "+" : number < 0 ? "−" : ""}${rendered}%`;
 }
 
-function fmtPct(v: number | null) {
-  if (v == null) return <span className="sv2-pct flat">—</span>;
-  if (v === 0) return <span className="sv2-pct flat">0%</span>;
-  const up = v > 0;
-  return <span className={`sv2-pct ${up ? "up" : "dn"}`}>{`${up ? "+" : ""}${v}%`}</span>;
+function uniqueCardCount(set: SetData) {
+  return Math.max(0, set.uniqueCards ?? set.cardsTotal ?? set.cards);
+}
+
+function printingCount(set: SetData) {
+  return Math.max(0, set.printings ?? set.cardsTotal ?? set.cards);
+}
+
+function pricedPrintingCount(set: SetData) {
+  return Math.max(0, set.pricedPrintings ?? set.cards);
 }
 
 function isCatalogOnly(set: SetData) {
-  return set.pricingStatus === "catalog_only";
+  return set.pricingStatus === "catalog_only" || pricedPrintingCount(set) === 0;
 }
 
-function setCardCount(set: SetData) {
-  return set.cardsTotal ?? set.cards;
+function hasLivePricing(set: SetData) {
+  return set.sourceKind !== "catalog_product"
+    && set.pricingStatus === "priced"
+    && !isCatalogOnly(set)
+    && (finiteNumber(set.price) ?? 0) > 0;
 }
 
-function setCardCountLabel(set: SetData) {
-  if (set.catalogCardCountKnown === false) return "—";
-  return setCardCount(set).toLocaleString();
+function hasSealedMarketPricing(set: SetData) {
+  return set.pricingStatus === "sealed_market" && (finiteNumber(set.price) ?? 0) > 0;
 }
 
-function SparkSVG({ data, up, w, h }: { data: number[]; up: boolean; w: number; h: number }) {
-  if (!data || data.length < 2) {
-    return <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} />;
+function weightedChange(sets: SetData[], field: "chg7d" | "chg30d") {
+  let weighted = 0;
+  let weight = 0;
+  for (const set of sets) {
+    const value = finiteNumber(set[field]);
+    const price = finiteNumber(set.price);
+    if (value == null || price == null || price <= 0) continue;
+    weighted += value * price;
+    weight += price;
   }
-  const mn = Math.min(...data);
-  const mx = Math.max(...data);
-  const rng = mx - mn || 1;
-  const pad = 2;
-  const pts = data.map((v, i) => {
-    const x = pad + (i / (data.length - 1)) * (w - pad * 2);
-    const y = h - pad - ((v - mn) / rng) * (h - pad * 2);
-    return [x.toFixed(1), y.toFixed(1)] as [string, string];
-  });
-  const poly = pts.map((p) => p.join(",")).join(" ");
-  const last = pts[pts.length - 1]!;
-  const first = pts[0]!;
-  const fillPoly = `${first[0]},${h} ${poly} ${last[0]},${h}`;
-  const stroke = up ? "#2D9961" : "#E04E4E";
-  const fillCol = up ? "rgba(45,153,97,0.16)" : "rgba(224,78,78,0.12)";
+  return weight > 0 ? weighted / weight : null;
+}
+
+function aggregateHistory(sets: SetData[]): SetIndexHistoryPoint[] {
+  const setsWithHistory = sets.filter((set) => (set.history?.length ?? 0) > 0);
+  if (setsWithHistory.length === 0) return [];
+
+  const byDate = new Map<string, SetIndexHistoryPoint & { contributors: number }>();
+  for (const set of setsWithHistory) {
+    for (const point of set.history ?? []) {
+      const current = byDate.get(point.date) ?? {
+        date: point.date,
+        value: 0,
+        cardCount: 0,
+        pricedCount: 0,
+        contributors: 0,
+      };
+      current.value += point.value;
+      current.cardCount += point.cardCount;
+      current.pricedCount += point.pricedCount;
+      current.contributors += 1;
+      byDate.set(point.date, current);
+    }
+  }
+
+  // Suppress partial snapshot days that would otherwise look like a market crash.
+  const requiredContributors = Math.max(1, Math.ceil(setsWithHistory.length * 0.75));
+  return Array.from(byDate.values())
+    .filter((point) => point.contributors >= requiredContributors)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((point) => ({
+      date: point.date,
+      value: point.value,
+      cardCount: point.cardCount,
+      pricedCount: point.pricedCount,
+    }));
+}
+
+function formatSnapshotDate(value: string | null) {
+  if (!value) return "History pending";
+  const date = new Date(`${value}T00:00:00Z`);
+  if (Number.isNaN(date.valueOf())) return "History pending";
+  return `Through ${date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  })}`;
+}
+
+function formatShortSnapshotDate(value: string | null | undefined) {
+  if (!value) return "—";
+  const date = new Date(`${value}T00:00:00Z`);
+  if (Number.isNaN(date.valueOf())) return "—";
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+}
+
+function MetricDelta({ value, period, compact = false }: { value: number | null; period: string; compact?: boolean }) {
+  const number = finiteNumber(value);
+  const direction = number == null || number === 0 ? "flat" : number > 0 ? "up" : "dn";
   return (
-    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} style={{ display: "block", overflow: "visible" }}>
-      <polygon points={fillPoly} fill={fillCol} />
-      <polyline points={poly} fill="none" stroke={stroke} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx={last[0]} cy={last[1]} r={2.5} fill={stroke} />
+    <span className={`sets-v2-delta ${direction}${compact ? " compact" : ""}`}>
+      {number != null && number !== 0 ? <span aria-hidden>{number > 0 ? "↑" : "↓"}</span> : null}
+      {fmtPct(number)} <small>{period}</small>
+    </span>
+  );
+}
+
+function SparkSVG({ data, up, w = 260, h = 40, dark = false }: { data: number[]; up: boolean; w?: number; h?: number; dark?: boolean }) {
+  if (!data || data.length < 2) return <span className="sets-v2-spark-empty" />;
+  const finiteData = data.filter(Number.isFinite);
+  if (finiteData.length < 2) return <span className="sets-v2-spark-empty" />;
+  const min = Math.min(...finiteData);
+  const max = Math.max(...finiteData);
+  const range = max - min || 1;
+  const pad = 3;
+  const points = finiteData.map((value, index) => {
+    const x = pad + (index / (finiteData.length - 1)) * (w - pad * 2);
+    const y = h - pad - ((value - min) / range) * (h - pad * 2);
+    return [x.toFixed(1), y.toFixed(1)] as const;
+  });
+  const line = points.map((point) => point.join(",")).join(" ");
+  const first = points[0]!;
+  const last = points[points.length - 1]!;
+  const area = `${first[0]},${h} ${line} ${last[0]},${h}`;
+  const stroke = dark ? (up ? "#68C692" : "#FF8585") : (up ? "#2D9961" : "#B83232");
+  const fill = dark ? (up ? "rgba(104,198,146,0.18)" : "rgba(255,133,133,0.14)") : (up ? "rgba(45,153,97,0.14)" : "rgba(184,50,50,0.10)");
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} role="presentation" focusable="false">
+      <polygon points={area} fill={fill} />
+      <polyline points={line} fill="none" stroke={stroke} strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+      <circle cx={last[0]} cy={last[1]} r="2.7" fill={stroke} />
     </svg>
   );
 }
 
-function HeadlineCard({
+function SetIndexHero({ summary }: { summary: IndexCardSummary }) {
+  const hasIndex = summary.liveMembers.length > 0;
+  const coverage = summary.printings > 0 ? (summary.pricedPrintings / summary.printings) * 100 : null;
+  const history = summary.history;
+  const spark = history.map((point) => point.value);
+  const hasHistory = spark.length >= 2;
+  const historyTrend = !hasHistory
+    ? "pending"
+    : spark[spark.length - 1]! > spark[0]!
+      ? "up"
+      : spark[spark.length - 1]! < spark[0]!
+        ? "down"
+        : "flat";
+  const historyTrendLabel = historyTrend === "up"
+    ? "Trending up"
+    : historyTrend === "down"
+      ? "Trending down"
+      : historyTrend === "flat"
+        ? "Flat"
+        : "History pending";
+  const historyTrendClass = historyTrend === "up"
+    ? "is-up"
+    : historyTrend === "down"
+      ? "is-down"
+      : "is-flat";
+  const sparkUp = hasHistory ? spark[spark.length - 1]! >= spark[0]! : true;
+  const style = {
+    ["--category-color" as string]: summary.color,
+    ["--category-tint" as string]: `${summary.color}28`,
+  } as CSSProperties;
+
+  return (
+    <a className="sets-v2-index-hero" href="#sets-by-category" style={style} aria-labelledby="sets-all-index-heading">
+      <span className="sets-v2-index-hero-main">
+        <span className="sets-v2-index-hero-kicker">Overall singles market</span>
+        <span className="sets-v2-index-hero-identity">
+          <span>
+            <h3 id="sets-all-index-heading">All Sets Index</h3>
+            <small>{summary.members.length} indexed releases</small>
+          </span>
+          <SetThumb
+            slug={summary.leader.slug}
+            code={summary.leader.code}
+            color={summary.leader.color}
+            fallbackImageUrl={summary.leader.representativeImage}
+            fallbackImageKind={summary.leader.representativeImageKind}
+            variant="hero"
+            priority
+          />
+        </span>
+        <span className="sets-v2-index-hero-value">
+          <strong>{hasIndex ? fmtUsd(summary.value) : "Index unavailable"}</strong>
+          {hasIndex
+            ? <MetricDelta value={summary.change7d} period="7D" compact />
+            : <span className="sets-v2-index-hero-pending">Pricing pending</span>}
+        </span>
+        <span className="sets-v2-index-hero-note">
+          {hasIndex
+            ? "Current value of every priced English printing in the indexed release catalog."
+            : "This release catalog does not have enough live pricing for a market index yet."}
+        </span>
+      </span>
+
+      <span className="sets-v2-index-hero-chart">
+        <span className="sets-v2-index-hero-chart-head">
+          <span>
+            <strong>Weekly basket history</strong>
+            <small>{history.length} stored snapshots</small>
+          </span>
+          <span className={historyTrendClass}>{historyTrendLabel}</span>
+        </span>
+        <span className="sets-v2-index-hero-plot" aria-hidden>
+          {hasHistory ? <SparkSVG data={spark} up={sparkUp} w={520} h={106} dark /> : <span className="sets-v2-spark-empty" />}
+        </span>
+        <span className="sets-v2-index-hero-dates">
+          <span>{formatShortSnapshotDate(history[0]?.date)}</span>
+          <span>{formatShortSnapshotDate(history[history.length - 1]?.date)}</span>
+        </span>
+      </span>
+
+      <span className="sets-v2-index-hero-stats">
+        <span><small>Priced releases</small><strong>{summary.liveMembers.length} / {summary.members.length}</strong></span>
+        <span><small>Priced printings</small><strong>{summary.pricedPrintings.toLocaleString()}</strong></span>
+        <span><small>Catalog rows</small><strong>{summary.printings.toLocaleString()}</strong></span>
+        <span><small>Pricing coverage</small><strong>{coverage == null ? "—" : `${Math.round(coverage)}%`}</strong></span>
+      </span>
+    </a>
+  );
+}
+
+function CategoryIndexCard({
+  summary,
+  priority,
+  href,
+}: {
+  summary: IndexCardSummary;
+  priority: boolean;
+  href: string;
+}) {
+  const hasIndex = summary.liveMembers.length > 0;
+  const coverage = summary.printings > 0 ? (summary.pricedPrintings / summary.printings) * 100 : null;
+  const knownCatalogCount = summary.members.length - summary.unknownCounts;
+  const knownCatalogCoverage = summary.members.length > 0
+    ? (knownCatalogCount / summary.members.length) * 100
+    : 0;
+  const style = {
+    ["--category-color" as string]: summary.color,
+    ["--category-tint" as string]: `${summary.color}18`,
+  } as CSSProperties;
+
+  return (
+    <a
+      className="sets-v2-category"
+      style={style}
+      href={href}
+      aria-label={`Jump to ${summary.label} releases`}
+    >
+      <span className="sets-v2-category-top">
+        <span className="sets-v2-category-code">{summary.shortCode}</span>
+        <span>
+          {summary.members.length} {summary.key === "promo_products" ? "products" : summary.members.length === 1 ? "release" : "releases"}
+        </span>
+      </span>
+      <span className="sets-v2-category-identity">
+        <span className="sets-v2-category-copy">
+          <strong>{summary.label}</strong>
+          <small>{CATEGORY_DESCRIPTIONS[summary.key as SetCategoryKey] ?? "Complete market overview across indexed releases."}</small>
+        </span>
+      </span>
+      <span className="sets-v2-category-media">
+        <SetThumb
+          slug={summary.leader.slug}
+          code={summary.leader.code}
+          color={summary.leader.color}
+          fallbackImageUrl={summary.leader.representativeImage}
+          fallbackImageKind={summary.leader.representativeImageKind}
+          variant="index"
+          priority={priority}
+        />
+        <span className="sets-v2-category-leader">
+          <small>Category leader · {summary.leader.code}</small>
+          <strong>{summary.leader.name}</strong>
+        </span>
+      </span>
+      <span className="sets-v2-category-market">
+        <span>
+          <strong>{hasIndex ? fmtUsd(summary.value) : `${summary.uniqueCards.toLocaleString()}+ inclusions`}</strong>
+          <small>{hasIndex ? "Singles price index" : `Declared cards · ${knownCatalogCount} products counted`}</small>
+        </span>
+        {hasIndex ? <MetricDelta value={summary.change7d} period="7D" compact /> : <span className="sets-v2-category-catalog">Catalog only</span>}
+      </span>
+      <span className="sets-v2-category-foot">
+        <span className="sets-v2-category-coverage-bar" aria-hidden>
+          <span style={{ width: `${hasIndex ? coverage ?? 0 : knownCatalogCoverage}%` }} />
+        </span>
+        <span className="sets-v2-category-coverage-copy">
+          <span>{hasIndex ? `${summary.pricedPrintings.toLocaleString()} / ${summary.printings.toLocaleString()} printings priced` : `${knownCatalogCount} / ${summary.members.length} product counts known`}</span>
+          <strong>{hasIndex ? (coverage == null ? "—" : `${Math.round(coverage)}%`) : summary.unknownCounts > 0 ? `${summary.unknownCounts} pending` : "Complete"}</strong>
+        </span>
+      </span>
+    </a>
+  );
+}
+
+function SetIndexCard({
   set,
-  label,
-  icon,
-  metric,
+  rank,
+  showRank,
   gameRouteSlug,
   priority = false,
 }: {
   set: SetData;
-  label: string;
-  icon: string;
-  metric: "30d" | "val" | "year" | "cards";
+  rank: number;
+  showRank: boolean;
   gameRouteSlug?: string | null;
   priority?: boolean;
 }) {
-  const colorD = set.color + "22";
-  const catalogOnly = isCatalogOnly(set);
-  let footer: React.ReactNode;
-  if (catalogOnly || metric === "cards") {
-    footer = (
-      <span className="sets-v2-hl-pct neutral" style={{ fontSize: 12 }}>
-        Catalog only
-      </span>
-    );
-  } else if (metric === "30d" || metric === "val") {
-    const cls = set.chg30d == null || set.chg30d === 0 ? "neutral" : set.chg30d > 0 ? "up" : "dn";
-    footer = (
-      <span className={`sets-v2-hl-pct ${cls}`}>
-        {set.chg30d == null ? "—" : `${set.chg30d > 0 ? "+" : ""}${set.chg30d}%`}{" "}
-        <span style={{ fontSize: 10, color: "var(--ink-3)", marginLeft: 4 }}>30D</span>
-      </span>
-    );
-  } else {
-    footer = (
-      <span className="sets-v2-hl-pct neutral" style={{ fontSize: 12 }}>
-        {set.year ? `Released ${set.year}` : "Release TBD"}
-      </span>
-    );
-  }
-  const style = { ["--hl-color" as string]: set.color, ["--hl-color-d" as string]: colorD } as React.CSSProperties;
+  const catalogProduct = set.sourceKind === "catalog_product";
+  const singlesIndexed = hasLivePricing(set);
+  const sealedMarket = hasSealedMarketPricing(set);
+  const unpriced = !singlesIndexed && !sealedMarket;
+  const type = set.type ?? classifySetType(set.code);
+  const unique = uniqueCardCount(set);
+  const uniqueKnown = finiteNumber(set.uniqueCards) != null;
+  const printings = printingCount(set);
+  const priced = pricedPrintingCount(set);
+  const displayRank = showRank && singlesIndexed;
+  const spark = (set.history ?? []).map((point) => point.value);
+  const sparkUp = spark.length >= 2 ? spark[spark.length - 1]! >= spark[0]! : true;
+  const style = {
+    ["--set-card-color" as string]: set.color,
+    ["--set-card-glow" as string]: `${set.color}20`,
+  } as CSSProperties;
+
   return (
-    <Link href={gamePath(gameRouteSlug, `/sets/${set.slug}`)} className="sets-v2-hl" style={style} prefetch={false}>
-      <div className="sets-v2-hl-glow" />
-      <div className="sets-v2-hl-head">
-        <span className="sets-v2-hl-label">{label}</span>
-        <span className="sets-v2-hl-icon">{icon}</span>
-      </div>
-      <div className="sets-v2-hl-code-row">
-        <span className="sets-v2-hl-code" style={{ color: set.color }}>{set.code}</span>
-        {set.year && <span className="sets-v2-hl-year">{set.year}</span>}
-      </div>
-      <div className="sets-v2-hl-title-row">
+    <Link
+      href={gamePath(gameRouteSlug, `/sets/${set.slug}`)}
+      className="sets-v2-card"
+      style={style}
+      aria-label={`Open ${set.code} ${set.name} set details`}
+      prefetch={false}
+    >
+      <span className="sets-v2-card-top">
+        <span className={displayRank ? "sets-v2-card-rank" : "sets-v2-card-family"}>
+          {displayRank ? `#${rank}` : SET_TYPE_LABELS[type]}
+        </span>
+        <span className="sets-v2-card-code">
+          <span className="sets-v2-card-dot" aria-hidden />
+          {set.code}
+        </span>
+      </span>
+
+      <span className="sets-v2-card-title">
+        <strong className="sets-v2-card-name" title={set.name}>{set.name}</strong>
+        <small className="sets-v2-card-sub">
+          {SET_TYPE_LABELS[type]}
+          {set.language ? ` · ${set.language}` : ""}
+          {set.year ? ` · ${set.year}` : ""}
+        </small>
+      </span>
+
+      <span className="sets-v2-card-art">
         <SetThumb
           slug={set.slug}
           code={set.code}
           color={set.color}
-          imageUrl={set.imageUrl}
-          variant="headline"
+          fallbackImageUrl={set.representativeImage}
+          fallbackImageKind={set.representativeImageKind}
+          variant="card"
           priority={priority}
         />
-        <div className="sets-v2-hl-name">{set.name}</div>
-      </div>
-      <div className="sets-v2-hl-stat-row">
-        <span className="sets-v2-hl-value">
-          {catalogOnly || metric === "cards" ? `${setCardCount(set).toLocaleString()} cards` : fmtUsd(set.price)}
+        {catalogProduct || unpriced ? (
+          <span className="sets-v2-card-status">
+            {sealedMarket ? "Sealed market" : catalogProduct ? "Catalog profile" : "Pricing pending"}
+          </span>
+        ) : null}
+      </span>
+
+      <span className="sets-v2-card-market">
+        <span className="sets-v2-card-market-line">
+          <span className="sets-v2-card-value">
+            <strong>{unpriced ? (set.catalogCardCountKnown === false ? "Contents pending" : `${unique.toLocaleString()} cards`) : fmtUsd(set.price)}</strong>
+            <small>{sealedMarket ? "One sealed product · TCG market" : catalogProduct ? "Official product catalog" : unpriced ? "Indexed release · pricing pending" : "Singles index · TCG market"}</small>
+          </span>
+          {unpriced ? <span className="sets-v2-card-catalog-tag">No price index</span> : <MetricDelta value={set.chg7d} period="7D" compact />}
         </span>
-        {footer}
-      </div>
-      <div className="sets-v2-hl-spark">
-        {set.pricingStatus === "sealed_market"
-          ? <span className="sv2-spark-pending">Price history building</span>
-          : <SparkSVG data={set.spark} up={(set.chg30d ?? set.chg7d ?? 0) >= 0} w={260} h={32} />}
-      </div>
+
+        <span className="sets-v2-card-spark" aria-hidden>
+          {singlesIndexed && spark.length >= 2 ? (
+            <SparkSVG data={spark} up={sparkUp} h={34} />
+          ) : (
+            <span className="sets-v2-spark-empty" />
+          )}
+        </span>
+
+        <span className="sets-v2-card-stats">
+          {catalogProduct ? (
+            <>
+              <span><small>Inclusions</small><strong>{set.catalogCardCountKnown === false ? "—" : unique.toLocaleString()}</strong></span>
+              <span><small>Count status</small><strong>{set.catalogCardCountKnown === false ? "Pending" : "Known"}</strong></span>
+              <span><small>Market</small><strong>{sealedMarket ? "Sealed" : "—"}</strong></span>
+            </>
+          ) : (
+            <>
+              <span><small>{uniqueKnown ? "Unique" : "Catalog rows"}</small><strong>{uniqueKnown ? unique.toLocaleString() : printings.toLocaleString()}</strong></span>
+              <span><small>Printings</small><strong>{printings.toLocaleString()}</strong></span>
+              <span><small>Priced</small><strong>{singlesIndexed ? `${priced.toLocaleString()} / ${printings.toLocaleString()}` : "—"}</strong></span>
+            </>
+          )}
+        </span>
+      </span>
     </Link>
+  );
+}
+
+function CategorySetRow({
+  row,
+  expanded,
+  gameRouteSlug,
+  onExpand,
+}: {
+  row: CategoryRow;
+  expanded: boolean;
+  gameRouteSlug?: string | null;
+  onExpand: () => void;
+}) {
+  const { summary, members, visibleMembers } = row;
+  const hasIndex = summary.liveMembers.length > 0;
+  const coverage = summary.printings > 0 ? (summary.pricedPrintings / summary.printings) * 100 : null;
+  const headingId = `sets-${summary.key}-heading`;
+  const gridId = `sets-${summary.key}-grid`;
+  const style = {
+    ["--category-color" as string]: summary.color,
+    ["--category-tint" as string]: `${summary.color}18`,
+  } as CSSProperties;
+
+  return (
+    <section
+      className="sets-v2-category-row"
+      id={`sets-${summary.key}`}
+      aria-labelledby={headingId}
+      style={style}
+    >
+      <div className="sets-v2-category-row-head">
+        <div className="sets-v2-category-row-title">
+          <span className="sets-v2-category-row-code">{SET_CATEGORY_SHORT_CODES[summary.key]}</span>
+          <span>
+            <span className="sets-v2-category-row-kicker">
+              {row.filtered
+                ? `${members.length} matching ${members.length === 1 ? "release" : "releases"}`
+                : `${summary.members.length} ${summary.members.length === 1 ? "release" : "releases"}${hasIndex && coverage != null ? ` · ${Math.round(coverage)}% priced` : ""}`}
+            </span>
+            <h3 id={headingId}>{summary.label}</h3>
+            <p>{CATEGORY_DESCRIPTIONS[summary.key]}</p>
+          </span>
+        </div>
+
+        <div className="sets-v2-category-row-market">
+          {hasIndex ? (
+            <span className="sets-v2-category-row-index">
+              <span>
+                <small>Category index</small>
+                <strong>{fmtUsd(summary.value)}</strong>
+              </span>
+              <MetricDelta value={summary.change7d} period="7D" compact />
+            </span>
+          ) : (
+            <span className="sets-v2-category-catalog">Catalog only · no price index</span>
+          )}
+          {!row.filtered && (expanded || members.length > visibleMembers.length) ? (
+            <button
+              type="button"
+              className="sets-v2-category-row-expand"
+              onClick={onExpand}
+              aria-expanded={expanded}
+              aria-controls={gridId}
+            >
+              {expanded ? "Show fewer" : `View all ${members.length}`} <span aria-hidden>{expanded ? "↑" : "→"}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="sets-v2-category-row-grid" id={gridId}>
+        {visibleMembers.map((set, index) => (
+          <SetIndexCard
+            key={`${set.slug}:${set.code}`}
+            set={set}
+            rank={index + 1}
+            showRank={false}
+            gameRouteSlug={gameRouteSlug}
+          />
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -192,344 +590,299 @@ export default function SetsClient({
   gameName?: string;
   loadError?: string | null;
 }) {
-  const router = useRouter();
-  const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
-  const [yearFilter, setYearFilter] = useState<string>("all");
+  const [yearFilter, setYearFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>("price");
   const [dir, setDir] = useState<SortDir>("desc");
-  const [visibleSetCount, setVisibleSetCount] = useState(SET_ROWS_PER_PAGE);
-
+  const [expandedCategories, setExpandedCategories] = useState<SetCategoryKey[]>([]);
   const sets = initialSets;
-  const totalCards = useMemo(() => sets.reduce((acc, s) => acc + (s.cardsTotal ?? s.cards), 0), [sets]);
-  const hasPricedSets = useMemo(() => sets.some(hasSetPricing), [sets]);
-  const hasReleasedPricing = useMemo(() => sets.some(hasLiveSetPricing), [sets]);
-  const hasSealedPricing = useMemo(() => sets.some((set) => set.pricingStatus === "sealed_market"), [sets]);
-  const pricingLabel = hasPricedSets
-    ? <>Pricing via <b>{hasSealedPricing ? "JustTCG + TCGCSV" : "JustTCG"}</b></>
-    : <>Catalog preview</>;
-  const promoProductView = typeFilter === "promo_products" ||
-    typeFilter === "anniversary" ||
-    typeFilter === "collection" ||
-    typeFilter === "special";
-  const mixedPricingView = typeFilter === "all" && hasSealedPricing;
 
-  const typeTabs = useMemo(() => {
-    const present = new Set<SetType>();
-    for (const s of sets) present.add(s.type ?? classify(s.code));
-    const tabs: Array<{ key: TypeFilter; label: string }> = [{ key: "all", label: "All" }];
-    for (const type of TYPE_ORDER) {
-      const isPresent = type === "promo_products"
-        ? PROMO_PRODUCT_TYPES.some((promoType) => present.has(promoType))
-        : present.has(type);
-      if (isPresent) tabs.push({ key: type, label: typeFilterLabel(type) });
-    }
-    return tabs;
+  const categorySummaries = useMemo<CategorySummary[]>(() => {
+    return SET_CATEGORY_ORDER.flatMap((key) => {
+      const members = sets.filter((set) => categoryForSet(set) === key);
+      if (members.length === 0) return [];
+      const liveMembers = members.filter(hasLivePricing);
+      const leaderPool = liveMembers.length > 0 ? liveMembers : members;
+      const leader = [...leaderPool].sort((a, b) => {
+        if (liveMembers.length > 0) return (finiteNumber(b.price) ?? 0) - (finiteNumber(a.price) ?? 0);
+        return uniqueCardCount(b) - uniqueCardCount(a);
+      })[0]!;
+      return [{
+        key,
+        label: categoryLabel(key, members),
+        members,
+        liveMembers,
+        leader,
+        value: liveMembers.reduce((sum, set) => sum + (finiteNumber(set.price) ?? 0), 0),
+        change7d: weightedChange(liveMembers, "chg7d"),
+        change30d: weightedChange(liveMembers, "chg30d"),
+        uniqueCards: members.reduce((sum, set) => sum + uniqueCardCount(set), 0),
+        printings: members.reduce((sum, set) => sum + printingCount(set), 0),
+        pricedPrintings: liveMembers.reduce((sum, set) => sum + pricedPrintingCount(set), 0),
+        unknownCounts: members.filter((set) => set.catalogCardCountKnown === false).length,
+        history: aggregateHistory(liveMembers),
+        color: CATEGORY_COLORS[key],
+      }];
+    });
   }, [sets]);
 
+  const indexedReleases = useMemo(
+    () => sets.filter((set) => set.sourceKind !== "catalog_product"),
+    [sets]
+  );
+  const liveSets = useMemo(() => indexedReleases.filter(hasLivePricing), [indexedReleases]);
+  const totalValue = useMemo(
+    () => liveSets.reduce((sum, set) => sum + (finiteNumber(set.price) ?? 0), 0),
+    [liveSets]
+  );
+  const totalUnique = useMemo(
+    () => indexedReleases.reduce((sum, set) => sum + uniqueCardCount(set), 0),
+    [indexedReleases]
+  );
+  const totalPrintings = useMemo(
+    () => indexedReleases.reduce((sum, set) => sum + printingCount(set), 0),
+    [indexedReleases]
+  );
+  const totalPriced = useMemo(
+    () => liveSets.reduce((sum, set) => sum + pricedPrintingCount(set), 0),
+    [liveSets]
+  );
+  const latestSnapshot = useMemo(() => {
+    const dates = sets.flatMap((set) => (set.history ?? []).map((point) => point.date));
+    return dates.sort((a, b) => b.localeCompare(a))[0] ?? null;
+  }, [sets]);
   const years = useMemo(() => {
-    const ys = new Set<number>();
-    for (const s of sets) if (s.year) ys.add(s.year);
-    return Array.from(ys).sort((a, b) => b - a);
+    const values = new Set<number>();
+    for (const set of sets) if (set.year) values.add(set.year);
+    return Array.from(values).sort((a, b) => b - a);
   }, [sets]);
 
   const filtered = useMemo(() => {
-    return sets.filter((s) => {
-      const t = s.type ?? classify(s.code);
-      if (typeFilter === "promo_products") {
-        if (!PROMO_PRODUCT_TYPES.includes(t)) return false;
-      } else if (typeFilter !== "all" && t !== typeFilter) {
-        return false;
-      }
-      if (yearFilter !== "all" && String(s.year) !== yearFilter) return false;
-      if (search) {
-        const q = search.toLowerCase();
-        if (!s.code.toLowerCase().includes(q) && !s.name.toLowerCase().includes(q) && !s.language?.toLowerCase().includes(q)) return false;
-      }
-      return true;
+    const query = search.trim().toLocaleLowerCase();
+    return sets.filter((set) => {
+      if (yearFilter !== "all" && String(set.year) !== yearFilter) return false;
+      if (!query) return true;
+      return [set.code, set.name, set.language, SET_TYPE_LABELS[set.type ?? classifySetType(set.code)]]
+        .filter(Boolean)
+        .some((value) => String(value).toLocaleLowerCase().includes(query));
     });
-  }, [sets, typeFilter, yearFilter, search]);
+  }, [sets, yearFilter, search]);
 
   const sorted = useMemo(() => {
-    const mult = dir === "asc" ? 1 : -1;
-    const list = [...filtered];
-    list.sort((a, b) => {
-      if (sort === "code") return a.code.localeCompare(b.code) * mult;
-      if (sort === "name") return a.name.localeCompare(b.name) * mult;
-      if (sort === "rank") return 0;
-      if (sort === "cards") return (setCardCount(a) - setCardCount(b)) * mult;
-      const av = (a[sort] as number | undefined) ?? 0;
-      const bv = (b[sort] as number | undefined) ?? 0;
-      return (av - bv) * mult;
+    const multiplier = dir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      if (sort === "code") return a.code.localeCompare(b.code, undefined, { numeric: true }) * multiplier;
+      if (sort === "name") return a.name.localeCompare(b.name) * multiplier;
+      if (sort === "uniqueCards") {
+        return ((uniqueCardCount(a) - uniqueCardCount(b)) * multiplier) || a.code.localeCompare(b.code, undefined, { numeric: true });
+      }
+      const aValue = hasLivePricing(a) ? finiteNumber(a[sort]) : null;
+      const bValue = hasLivePricing(b) ? finiteNumber(b[sort]) : null;
+      if (aValue == null && bValue == null) return a.code.localeCompare(b.code, undefined, { numeric: true });
+      if (aValue == null) return 1;
+      if (bValue == null) return -1;
+      return ((aValue - bValue) * multiplier) || a.code.localeCompare(b.code, undefined, { numeric: true });
     });
-    return list;
   }, [filtered, sort, dir]);
-  const visibleSets = useMemo(
-    () => sorted.slice(0, visibleSetCount),
-    [sorted, visibleSetCount]
-  );
 
-  useEffect(() => {
-    setVisibleSetCount(SET_ROWS_PER_PAGE);
-  }, [typeFilter, yearFilter, search, sort, dir]);
+  const overallIndexSummary = useMemo<IndexCardSummary | null>(() => {
+    const leaderPool = liveSets.length > 0 ? liveSets : indexedReleases;
+    const leader = [...leaderPool].sort((a, b) => (
+      (finiteNumber(b.price) ?? 0) - (finiteNumber(a.price) ?? 0)
+      || uniqueCardCount(b) - uniqueCardCount(a)
+    ))[0];
+    if (!leader) return null;
 
-  const headlineCards = useMemo(() => {
-    if (sets.length === 0) return null;
-    const live = sets.filter(hasLiveSetPricing);
-    const pool = live.length > 0 ? live : sets;
-    const bigMover = [...pool].sort((a, b) => {
-      if (live.length === 0) return setCardCount(b) - setCardCount(a);
-      return Math.abs(b.chg30d ?? 0) - Math.abs(a.chg30d ?? 0);
-    })[0]!;
-    const mostValuable = [...pool].sort((a, b) => {
-      if (live.length === 0) return setCardCount(b) - setCardCount(a);
-      return b.price - a.price;
-    })[0]!;
-    const newest = [...pool].sort((a, b) => {
-      const ay = a.year ?? 0;
-      const by = b.year ?? 0;
-      if (by !== ay) return by - ay;
-      return b.code.localeCompare(a.code);
-    })[0]!;
-    return { bigMover, mostValuable, newest };
-  }, [sets]);
+    return {
+      key: "all",
+      shortCode: "MARKET",
+      label: "All Sets Index",
+      members: indexedReleases,
+      liveMembers: liveSets,
+      leader,
+      value: totalValue,
+      change7d: weightedChange(liveSets, "chg7d"),
+      change30d: weightedChange(liveSets, "chg30d"),
+      uniqueCards: totalUnique,
+      printings: totalPrintings,
+      pricedPrintings: totalPriced,
+      unknownCounts: 0,
+      history: aggregateHistory(liveSets),
+      color: "#FF4936",
+    };
+  }, [indexedReleases, liveSets, totalPriced, totalPrintings, totalUnique, totalValue]);
 
-  function toggleSort(k: SortKey) {
-    if (sort === k) {
-      setDir(dir === "asc" ? "desc" : "asc");
-    } else {
-      setSort(k);
-      setDir(k === "code" || k === "name" ? "asc" : "desc");
-    }
+  const familyIndexCards = useMemo<IndexCardSummary[]>(() => (
+    categorySummaries.map((summary) => ({
+      ...summary,
+      shortCode: SET_CATEGORY_SHORT_CODES[summary.key],
+    }))
+  ), [categorySummaries]);
+
+  const categoryRows = useMemo<CategoryRow[]>(() => {
+    const showEveryMatch = yearFilter !== "all" || search.trim().length > 0;
+    return categorySummaries.flatMap((summary) => {
+      const members = sorted.filter((set) => categoryForSet(set) === summary.key);
+      if (members.length === 0) return [];
+      const expanded = expandedCategories.includes(summary.key);
+      return [{
+        summary,
+        members,
+        visibleMembers: showEveryMatch || expanded ? members : members.slice(0, 4),
+        filtered: showEveryMatch,
+      }];
+    });
+  }, [categorySummaries, expandedCategories, search, sorted, yearFilter]);
+
+  const hasActiveFilters = yearFilter !== "all" || search.trim().length > 0;
+
+  function clearFilters() {
+    setYearFilter("all");
+    setSearch("");
   }
 
-  function sortIndicator(k: SortKey) {
-    if (sort !== k) return null;
-    return <span className="sets-v2-sort-arrow">{dir === "asc" ? "▲" : "▼"}</span>;
+  function toggleCategory(key: SetCategoryKey) {
+    setExpandedCategories((current) => (
+      current.includes(key) ? current.filter((item) => item !== key) : [...current, key]
+    ));
   }
 
   return (
     <section className="sets-v2-page">
-      <div className="sets-v2-breadcrumb">
-        <Link href="/" prefetch={false}>Moon Market</Link>
-        <span className="bsep">›</span>
-        <span className="here">Sets</span>
-      </div>
+      <nav className="sets-v2-breadcrumb" aria-label="Breadcrumb">
+        <Link href={gamePath(gameRouteSlug)} prefetch={false}>{gameName}</Link>
+        <span aria-hidden>›</span>
+        <span aria-current="page">Sets</span>
+      </nav>
 
-      <div className="sets-v2-head">
+      <header className="sets-v2-head">
         <div>
-          <div className="sets-v2-head-eyebrow">{gameName}</div>
-          <div className="sets-v2-head-title">
-            Set <span>Index</span>
-          </div>
-          <div className="sets-v2-head-sub">
-            Browse all {sets.length} tracked sets. Click a row to open a set&rsquo;s deep-dive.
-          </div>
+          <div className="sets-v2-head-eyebrow">Release intelligence</div>
+          <h1 className="sets-v2-head-title">Explore <span>Sets</span></h1>
+          <p className="sets-v2-head-sub">
+            Compare release families, see where value is concentrated, and open any set for its card-level breakdown.
+          </p>
         </div>
         <div className="sets-v2-head-meta">
-          {pricingLabel}
+          <span className="sets-v2-live-dot" aria-hidden /> Pricing via <strong>JustTCG</strong>
           <br />
-          {totalCards.toLocaleString()} cards tracked
+          {formatSnapshotDate(latestSnapshot)}
         </div>
-      </div>
+      </header>
 
-      {headlineCards && (
-        <div className="sets-v2-hl-row">
-          <HeadlineCard
-            set={headlineCards.bigMover}
-            label={hasReleasedPricing ? "Biggest Mover · 30D" : "Largest Catalog"}
-            icon="📈"
-            metric={hasReleasedPricing ? "30d" : "cards"}
-            gameRouteSlug={gameRouteSlug}
-            priority
-          />
-          <HeadlineCard
-            set={headlineCards.mostValuable}
-            label={hasReleasedPricing ? mixedPricingView ? "Highest Market Value" : "Highest Index Value" : "Most Cards"}
-            icon="💎"
-            metric={hasReleasedPricing ? "val" : "cards"}
-            gameRouteSlug={gameRouteSlug}
-          />
-          <HeadlineCard set={headlineCards.newest} label="Newest Release" icon="🆕" metric="year" gameRouteSlug={gameRouteSlug} />
-        </div>
-      )}
-
-      <div className="sets-v2-filter">
-        <div className="sets-v2-filter-left">
-          <div className="sets-v2-f-group">
-            {typeTabs.map((t) => (
-              <button
-                key={t.key}
-                type="button"
-                className={`sets-v2-f-tab ${typeFilter === t.key ? "on" : ""}`}
-                onClick={() => setTypeFilter(t.key)}
-              >
-                {t.label}
-              </button>
+      {overallIndexSummary || familyIndexCards.length > 0 ? (
+        <section className="sets-v2-categories" aria-labelledby="sets-category-heading">
+          <div className="sets-v2-section-head">
+            <div>
+              <span className="sets-v2-section-kicker">Market at a glance</span>
+              <h2 id="sets-category-heading">Set index overview</h2>
+            </div>
+            <p>One market headline, followed by a visual snapshot of every release family.</p>
+          </div>
+          {overallIndexSummary ? <SetIndexHero summary={overallIndexSummary} /> : null}
+          <div className="sets-v2-category-grid" data-count={familyIndexCards.length}>
+            {familyIndexCards.map((summary, index) => (
+              <CategoryIndexCard
+                key={summary.key}
+                summary={summary}
+                priority={index < 2}
+                href={`#sets-${summary.key}`}
+              />
             ))}
           </div>
-          {years.length > 0 && (
-            <select className="sets-v2-f-sel" value={yearFilter} onChange={(e) => setYearFilter(e.target.value)}>
-              <option value="all">All years</option>
-              {years.map((y) => (
-                <option key={y} value={String(y)}>{y}</option>
-              ))}
-            </select>
-          )}
-        </div>
-        <div className="sets-v2-filter-right">
-          <input
-            type="text"
-            className="sets-v2-f-search"
-            placeholder="Search set name or code…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <span className="sets-v2-f-count">
-            <b>{sorted.length}</b> of {sets.length} sets
-          </span>
-        </div>
-      </div>
+        </section>
+      ) : null}
 
-      <div className="sets-v2-table-wrap">
-        <table className="sets-v2-table">
-          <colgroup>
-            <col className="c-rank" />
-            <col className="c-thumb" />
-            <col className="c-code" />
-            <col className="c-name" />
-            <col className="c-val" />
-            <col className="c-d1" />
-            <col className="c-d7" />
-            <col className="c-d30" />
-            <col className="c-cards" />
-            <col className="c-spark" />
-          </colgroup>
-          <thead>
-            <tr>
-              <th className={`r${sort === "rank" ? " sorted" : ""}`} onClick={() => toggleSort("rank")}>
-                # {sortIndicator("rank")}
-              </th>
-              <th aria-label="Box art" />
-              <th className={sort === "code" ? "sorted" : ""} onClick={() => toggleSort("code")}>
-                Set {sortIndicator("code")}
-              </th>
-              <th className={sort === "name" ? "sorted" : ""} onClick={() => toggleSort("name")}>
-                Name {sortIndicator("name")}
-              </th>
-              <th className={`r${sort === "price" ? " sorted" : ""}`} onClick={() => toggleSort("price")}>
-                {promoProductView ? "Sealed Market" : mixedPricingView ? "Market Value" : "Index Value"} {sortIndicator("price")}
-              </th>
-              <th className={`r${sort === "chg1d" ? " sorted" : ""}`} onClick={() => toggleSort("chg1d")}>
-                24H {sortIndicator("chg1d")}
-              </th>
-              <th className={`r${sort === "chg7d" ? " sorted" : ""}`} onClick={() => toggleSort("chg7d")}>
-                7D {sortIndicator("chg7d")}
-              </th>
-              <th className={`r${sort === "chg30d" ? " sorted" : ""}`} onClick={() => toggleSort("chg30d")}>
-                30D {sortIndicator("chg30d")}
-              </th>
-              <th className={`r${sort === "cards" ? " sorted" : ""}`} onClick={() => toggleSort("cards")}>
-                Cards {sortIndicator("cards")}
-              </th>
-              <th className="r">7D Trend</th>
-            </tr>
-          </thead>
-          <tbody>
-            {sorted.length === 0 ? (
-              <tr>
-                <td colSpan={10} style={{ textAlign: "center", color: "var(--ink-3)", padding: 40 }}>
-                  {loadError ?? "No sets match these filters."}
-                </td>
-              </tr>
-            ) : (
-              visibleSets.map((s, i) => {
-                const catalogOnly = isCatalogOnly(s);
-                const empty = !hasSetPricing(s);
-                return (
-                  <tr key={s.code} onClick={() => router.push(gamePath(gameRouteSlug, `/sets/${s.slug}`))}>
-                    <td className="sv2-rank">{i + 1}</td>
-                    <td className="sv2-thumb-cell">
-                      <SetThumb slug={s.slug} code={s.code} color={s.color} imageUrl={s.imageUrl} variant="table" />
-                    </td>
-                    <td>
-                      <div className="sv2-code-cell">
-                        <span className="sv2-dot" style={{ background: s.color }} />
-                        <span className="sv2-code">{s.code}</span>
-                        {s.year && <span className="sv2-year">{s.year}</span>}
-                      </div>
-                    </td>
-                    <td>
-                      <div className="sv2-name">
-                        {s.name}
-                        {s.comingSoon ? (
-                          <span className="sv2-coming-soon">Coming Soon</span>
-                        ) : catalogOnly ? (
-                          <span className="sv2-coming-soon">Catalog only</span>
-                        ) : null}
-                        <span className="sv2-row-arrow">→</span>
-                      </div>
-                    </td>
-                    <td className={`sv2-val${empty ? " muted" : ""}`}>
-                      {empty ? "—" : fmtUsd(s.price)}
-                      {mixedPricingView && !empty && (
-                        <span className="sv2-price-kind">
-                          {s.pricingStatus === "sealed_market" ? "sealed" : "index"}
-                        </span>
-                      )}
-                    </td>
-                    <td>{empty ? <span className="sv2-pct flat">—</span> : fmtPct(s.chg1d)}</td>
-                    <td>{empty ? <span className="sv2-pct flat">—</span> : fmtPct(s.chg7d)}</td>
-                    <td>{empty ? <span className="sv2-pct flat">—</span> : fmtPct(s.chg30d)}</td>
-                    <td className="sv2-cards">{setCardCountLabel(s)}</td>
-                    <td className="sv2-spark">
-                      {empty || s.pricingStatus === "sealed_market"
-                        ? <span className="sv2-spark-pending">—</span>
-                        : <SparkSVG data={s.spark} up={(s.chg30d ?? s.chg7d ?? 0) >= 0} w={100} h={22} />}
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+      <section className="sets-v2-browser" id="sets-by-category" aria-labelledby="sets-browser-heading">
+        <div className="sets-v2-section-head sets-v2-browser-head">
+          <div>
+            <span className="sets-v2-section-kicker">Market by release family</span>
+            <h2 id="sets-browser-heading">Sets by category</h2>
+          </div>
+          <p>Each row surfaces its four leading releases. Expand any category for the complete set library.</p>
+        </div>
 
-      {visibleSets.length < sorted.length && (
-        <div className="sets-v2-load-more">
+        <div className="sets-v2-toolbar">
+          <div className="sets-v2-toolbar-controls">
+            <label className="sets-v2-search">
+              <span className="sr-only">Search sets</span>
+              <input
+                type="search"
+                placeholder="Search name, code, or language"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+              />
+            </label>
+            {years.length > 0 ? (
+              <label className="sets-v2-select-label">
+                <span>Year</span>
+                <select value={yearFilter} onChange={(event) => setYearFilter(event.target.value)} aria-label="Filter sets by year">
+                  <option value="all">All years</option>
+                  {years.map((year) => <option key={year} value={String(year)}>{year}</option>)}
+                </select>
+              </label>
+            ) : null}
+            <label className="sets-v2-select-label">
+              <span>Sort</span>
+              <select
+                value={`${sort}:${dir}`}
+                onChange={(event) => {
+                  const [nextSort, nextDir] = event.target.value.split(":") as [SortKey, SortDir];
+                  setSort(nextSort);
+                  setDir(nextDir);
+                }}
+                aria-label="Sort sets"
+              >
+                <option value="price:desc">Highest index</option>
+                <option value="chg7d:desc">Best 7D change</option>
+                <option value="chg30d:desc">Best 30D change</option>
+                <option value="uniqueCards:desc">Largest catalog</option>
+                <option value="code:asc">Set code</option>
+                <option value="name:asc">Set name</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div className="sets-v2-result-bar" aria-live="polite">
           <span>
-            Showing {visibleSets.length} of {sorted.length} matching sets
+            <strong>{sorted.length}</strong> {sorted.length === 1 ? "release" : "releases"}
+            {categoryRows.length > 0 ? ` across ${categoryRows.length} ${categoryRows.length === 1 ? "category" : "categories"}` : ""}
           </span>
-          <button
-            type="button"
-            onClick={() => setVisibleSetCount((count) => count + SET_ROWS_PER_PAGE)}
-          >
-            Load {Math.min(SET_ROWS_PER_PAGE, sorted.length - visibleSets.length)} more
-          </button>
+          {hasActiveFilters ? <button type="button" onClick={clearFilters}>Clear filters ×</button> : <span>Top four shown per category · expand a row to see all</span>}
         </div>
-      )}
 
-      <div className="sets-v2-note">
+        {sorted.length === 0 ? (
+          <div className="sets-v2-empty">
+            <strong>No releases match these filters.</strong>
+            <span>Try a broader category, another year, or clear the search.</span>
+            <button type="button" onClick={clearFilters}>Clear all filters</button>
+          </div>
+        ) : (
+          <div className="sets-v2-category-rows">
+            {categoryRows.map((row) => (
+              <CategorySetRow
+                key={row.summary.key}
+                row={row}
+                expanded={expandedCategories.includes(row.summary.key)}
+                gameRouteSlug={gameRouteSlug}
+                onExpand={() => toggleCategory(row.summary.key)}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      <details className="sets-v2-methodology">
+        <summary>How the set index and counts work</summary>
         <div>
-          {loadError ? (
-            loadError
-          ) : promoProductView ? (
-            "Sealed Market is the current TCGplayer market price for one unopened product. It is not the sum of the included cards."
-          ) : mixedPricingView ? (
-            "Market Value includes two labeled metrics: Index is the sum of priced cards in a set; Sealed is the market price of one unopened product."
-          ) : hasPricedSets ? (
-            <>
-              Index Value = sum of average market prices for every priced card in the set. Skewed by chase-card concentration.{" "}
-              <a href="#">Read methodology →</a>
-            </>
-          ) : (
-            "Catalog-only preview shows imported set and card counts. Pricing and market movement stay hidden until a provider is enabled."
-          )}
+          <p><strong>Singles index</strong> is the sum of current TCG market prices for every priced printing in a release. It is a comparable basket, not sealed-box value or market capitalization.</p>
+          <p>When available, <strong>unique cards</strong> collapses variants that share a printed card number. Otherwise the interface labels the source count as <strong>catalog rows</strong>. Printings include alternate art and other catalog variants; priced coverage shows how many rows currently have market data.</p>
+          <p>History charts use stored weekly set-index snapshots. Sealed promotional-product prices are labeled separately and never enter the singles index.</p>
         </div>
-        <div>
-          {sets.length} sets · {totalCards.toLocaleString()} cards tracked
-        </div>
-      </div>
+      </details>
+
+      {loadError ? <p className="sets-v2-load-error">{loadError}</p> : null}
     </section>
   );
 }

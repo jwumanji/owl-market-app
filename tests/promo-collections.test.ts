@@ -39,6 +39,7 @@ test("catalog entries become non-priced set cards with official sources", () => 
   assert.equal(sets.length, PROMO_COLLECTION_CATALOG.length);
   for (const set of sets) {
     assert.equal(set.pricingStatus, "catalog_only");
+    assert.equal(set.sourceKind, "catalog_product");
     assert.equal(set.price, 0);
     assert.ok(set.officialUrl?.startsWith("https://"));
     assert.ok(["anniversary", "collection", "special"].includes(set.type ?? ""));

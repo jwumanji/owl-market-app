@@ -1,7 +1,7 @@
 import SetsClient from "./SetsClient";
 import { loadSets } from "./load-sets";
 import { DEFAULT_PUBLIC_GAME_ROUTE_SLUG } from "@/lib/game-scope";
-import { SETS as FALLBACK_SETS, type SetData } from "./sets-data";
+import type { SetData } from "./sets-data";
 
 
 function fallbackGameName(gameRouteSlug: string | null | undefined) {
@@ -21,16 +21,15 @@ export async function SetsPageContent({
   let initialSets: SetData[];
   let gameName = fallbackGameName(gameRouteSlug);
   let loadError: string | null = null;
-  const isDefaultGame = !gameRouteSlug || gameRouteSlug === DEFAULT_PUBLIC_GAME_ROUTE_SLUG;
 
   try {
     const data = await loadSets({ game: gameRouteSlug });
     const loadedSets = data.sets as unknown as SetData[];
     gameName = data.game.name;
-    initialSets = loadedSets.length > 0 ? loadedSets : isDefaultGame ? FALLBACK_SETS : [];
+    initialSets = loadedSets;
   } catch {
-    initialSets = isDefaultGame ? FALLBACK_SETS : [];
-    loadError = isDefaultGame ? null : `Failed to load ${gameName} catalog data.`;
+    initialSets = [];
+    loadError = `Failed to load ${gameName} catalog data.`;
   }
 
   return <SetsClient initialSets={initialSets} gameRouteSlug={gameRouteSlug} gameName={gameName} loadError={loadError} />;

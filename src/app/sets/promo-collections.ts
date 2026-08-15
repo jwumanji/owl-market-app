@@ -125,6 +125,9 @@ export function promoCollectionSets(
       chgMax: 0,
       cards: 0,
       cardsTotal: entry.cardCount ?? 0,
+      uniqueCards: entry.cardCount ?? 0,
+      printings: entry.cardCount ?? 0,
+      pricedPrintings: 0,
       catalogCardCountKnown: entry.cardCount != null,
       volume: hasPrice ? "TCGplayer sealed market" : "catalog only",
       ath: hasPrice && market.ath != null ? `$${market.ath.toLocaleString("en-US", { maximumFractionDigits: 2 })}` : "—",
@@ -141,8 +144,11 @@ export function promoCollectionSets(
       },
       perfUp: [true, (chg1d ?? 0) >= 0, (chg7d ?? 0) >= 0, (chg30d ?? 0) >= 0, true, true],
       topCards: [],
+      representativeImageKind: "product",
+      history: [],
       pricingStatus: hasPrice ? "sealed_market" : "catalog_only",
       pricingUpdatedAt: market?.updatedAt ?? null,
+      sourceKind: "catalog_product",
     };
   });
 }

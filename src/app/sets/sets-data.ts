@@ -18,6 +18,12 @@ export interface SetData {
   chgMax: number;
   cards: number;
   cardsTotal?: number;
+  /** Distinct printed card numbers in this release (variants collapsed). */
+  uniqueCards?: number;
+  /** All catalog rows/printings, including variants. */
+  printings?: number;
+  /** Printings with a current market price. */
+  pricedPrintings?: number;
   catalogCardCountKnown?: boolean;
   volume: string;
   ath: string;
@@ -28,9 +34,14 @@ export interface SetData {
   perfUp: boolean[];
   topCards: TopCard[];
   catalogCards?: CatalogSetCard[];
+  representativeImage?: string | null;
+  representativeImageKind?: "product" | "card";
+  history?: SetIndexHistoryPoint[];
   comingSoon?: boolean;
   pricingStatus?: "priced" | "sealed_market" | "catalog_only";
   pricingUpdatedAt?: string | null;
+  /** Distinguishes database-backed releases from static official product profiles. */
+  sourceKind?: "indexed_release" | "catalog_product";
 }
 
 export function hasSetPricing(set: SetData) {
@@ -44,6 +55,13 @@ export function hasSetChartData(set: SetData) {
 
 export function hasLiveSetPricing(set: SetData) {
   return !set.comingSoon && hasSetPricing(set);
+}
+
+export interface SetIndexHistoryPoint {
+  date: string;
+  value: number;
+  cardCount: number;
+  pricedCount: number;
 }
 
 export interface CatalogSetCard {
