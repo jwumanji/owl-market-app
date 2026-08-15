@@ -161,10 +161,12 @@ export default function SetDetailClient({
 
   const catalogOnly = isCatalogOnly(set);
   const sealedMarket = set.pricingStatus === "sealed_market";
-  const officialPromoProduct = Boolean(set.officialUrl);
+  const officialPromoProduct = set.sourceKind === "catalog_product";
+  const catalogProfile = officialPromoProduct || catalogOnly;
   const catalogCardCountKnown = set.catalogCardCountKnown !== false;
   const catalogCards = set.catalogCards ?? [];
   const cardCount = setCardCount(set);
+  const uniqueCardsKnown = set.uniqueCards != null;
   const uniqueCards = set.uniqueCards ?? cardCount;
   const printings = set.printings ?? cardCount;
   const pricedPrintings = set.pricedPrintings ?? set.cards;
@@ -317,7 +319,9 @@ export default function SetDetailClient({
                 ? `${set.language ? `${set.language} ` : ""}official Bandai promotional release${catalogCardCountKnown ? ` with ${cardCount.toLocaleString()} included cards` : ""}.`
                 : catalogOnly
                 ? `${gameName} ${set.code} - ${cardCount.toLocaleString()} catalog cards imported. No live prices are available for this set yet.`
-                : `${gameName} ${set.code} · ${uniqueCards.toLocaleString()} unique cards and ${pricedPrintings.toLocaleString()} priced printings.`}
+                : uniqueCardsKnown
+                  ? `${gameName} ${set.code} · ${uniqueCards.toLocaleString()} unique cards and ${pricedPrintings.toLocaleString()} priced printings.`
+                  : `${gameName} ${set.code} · ${pricedPrintings.toLocaleString()} of ${printings.toLocaleString()} catalog rows priced.`}
               {set.officialUrl && (
                 <>
                   {" "}
@@ -378,7 +382,9 @@ export default function SetDetailClient({
                     ? set.comingSoon
                       ? "Upcoming release · TCGplayer preorder market · USD"
                       : "One unopened product · TCGplayer market · USD"
-                    : `${uniqueCards.toLocaleString()} unique cards · ${pricedPrintings.toLocaleString()} of ${printings.toLocaleString()} printings priced · USD`
+                    : uniqueCardsKnown
+                      ? `${uniqueCards.toLocaleString()} unique cards · ${pricedPrintings.toLocaleString()} of ${printings.toLocaleString()} printings priced · USD`
+                      : `${pricedPrintings.toLocaleString()} of ${printings.toLocaleString()} catalog rows priced · USD`
                   : `${cardCount.toLocaleString()} catalog cards tracked`}
               </div>
             </div>
@@ -408,12 +414,12 @@ export default function SetDetailClient({
             )}
           </div>
           <div className="setd-perf-strip">
-            <PerfCell period="1H" v={hasPricing ? 0 : null} />
+            <PerfCell period="1H" v={null} />
             <PerfCell period="24H" v={hasPricing ? set.chg1d : null} />
             <PerfCell period="7D" v={hasPricing ? set.chg7d : null} />
             <PerfCell period="30D" v={hasPricing ? set.chg30d : null} />
-            <PerfCell period="1Y" v={hasPricing ? sealedMarket ? set.chgMax : yearHistoryChange : null} />
-            <PerfCell period="MAX" v={hasPricing ? sealedMarket ? set.chgMax : maxHistoryChange : null} />
+            <PerfCell period="1Y" v={hasPricing && !sealedMarket ? yearHistoryChange : null} />
+            <PerfCell period="MAX" v={hasPricing && !sealedMarket ? maxHistoryChange : null} />
           </div>
         </div>
       </div>
@@ -423,7 +429,7 @@ export default function SetDetailClient({
           <div>
             <div className="setd-tc-eyebrow">Holdings</div>
             <div className="setd-tc-title">
-              {catalogOnly ? "Catalog Cards" : "Top Cards"} in <span>{set.code}</span>
+              {catalogProfile ? "Catalog Cards" : "Top Cards"} in <span>{set.code}</span>
             </div>
             <div className="setd-tc-sub">
               {officialPromoProduct
@@ -452,7 +458,7 @@ export default function SetDetailClient({
           )}
         </div>
         <div className="setd-tc-wrap">
-          {catalogOnly ? (
+          {catalogProfile ? (
             <CatalogCardsTable cards={catalogCards} gameRouteSlug={gameRouteSlug} setCode={set.code} />
           ) : set.topCards.length === 0 ? (
             <div className="setd-empty-state">No priced printings in this set yet.</div>
@@ -537,7 +543,7 @@ export default function SetDetailClient({
         </div>
       </div>
 
-      {!catalogOnly && catalogCards.length > 0 && (
+      {!catalogProfile && catalogCards.length > 0 && (
         <div className="setd-tc-section">
           <div className="setd-tc-head">
             <div>

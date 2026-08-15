@@ -104,7 +104,14 @@ function isCatalogOnly(set: SetData) {
 }
 
 function hasLivePricing(set: SetData) {
-  return !isCatalogOnly(set) && (finiteNumber(set.price) ?? 0) > 0;
+  return set.sourceKind !== "catalog_product"
+    && set.pricingStatus === "priced"
+    && !isCatalogOnly(set)
+    && (finiteNumber(set.price) ?? 0) > 0;
+}
+
+function hasSealedMarketPricing(set: SetData) {
+  return set.pricingStatus === "sealed_market" && (finiteNumber(set.price) ?? 0) > 0;
 }
 
 function weightedChange(sets: SetData[], field: "chg7d" | "chg30d") {
@@ -296,8 +303,8 @@ function SetIndexHero({ summary }: { summary: IndexCardSummary }) {
 
       <span className="sets-v2-index-hero-stats">
         <span><small>Priced releases</small><strong>{summary.liveMembers.length} / {summary.members.length}</strong></span>
-        <span><small>Release card numbers</small><strong>{summary.uniqueCards.toLocaleString()}</strong></span>
-        <span><small>Printings tracked</small><strong>{summary.printings.toLocaleString()}</strong></span>
+        <span><small>Priced printings</small><strong>{summary.pricedPrintings.toLocaleString()}</strong></span>
+        <span><small>Catalog rows</small><strong>{summary.printings.toLocaleString()}</strong></span>
         <span><small>Pricing coverage</small><strong>{coverage == null ? "—" : `${Math.round(coverage)}%`}</strong></span>
       </span>
     </a>
@@ -392,14 +399,17 @@ function SetIndexCard({
   priority?: boolean;
 }) {
   const catalogProduct = set.sourceKind === "catalog_product";
-  const unpriced = !hasLivePricing(set);
+  const singlesIndexed = hasLivePricing(set);
+  const sealedMarket = hasSealedMarketPricing(set);
+  const unpriced = !singlesIndexed && !sealedMarket;
   const type = set.type ?? classifySetType(set.code);
   const unique = uniqueCardCount(set);
+  const uniqueKnown = finiteNumber(set.uniqueCards) != null;
   const printings = printingCount(set);
   const priced = pricedPrintingCount(set);
-  const displayRank = showRank && !unpriced;
-  const historySpark = (set.history ?? []).map((point) => point.value);
-  const spark = historySpark.length >= 2 ? historySpark : set.spark;
+  const displayRank = showRank && singlesIndexed;
+  const spark = (set.history ?? []).map((point) => point.value);
+  const sparkUp = spark.length >= 2 ? spark[spark.length - 1]! >= spark[0]! : true;
   const style = {
     ["--set-card-color" as string]: set.color,
     ["--set-card-glow" as string]: `${set.color}20`,
@@ -440,31 +450,46 @@ function SetIndexCard({
           fallbackImageUrl={set.representativeImage}
           fallbackImageKind={set.representativeImageKind}
           variant="card"
+          priority={priority}
         />
-        {unpriced ? <span className="sets-v2-card-status">{catalogProduct ? "Catalog profile" : "Pricing pending"}</span> : null}
+        {catalogProduct || unpriced ? (
+          <span className="sets-v2-card-status">
+            {sealedMarket ? "Sealed market" : catalogProduct ? "Catalog profile" : "Pricing pending"}
+          </span>
+        ) : null}
       </span>
 
       <span className="sets-v2-card-market">
         <span className="sets-v2-card-market-line">
           <span className="sets-v2-card-value">
             <strong>{unpriced ? (set.catalogCardCountKnown === false ? "Contents pending" : `${unique.toLocaleString()} cards`) : fmtUsd(set.price)}</strong>
-            <small>{catalogProduct ? "Official product catalog" : unpriced ? "Indexed release · pricing pending" : "Singles index · TCG market"}</small>
+            <small>{sealedMarket ? "One sealed product · TCG market" : catalogProduct ? "Official product catalog" : unpriced ? "Indexed release · pricing pending" : "Singles index · TCG market"}</small>
           </span>
           {unpriced ? <span className="sets-v2-card-catalog-tag">No price index</span> : <MetricDelta value={set.chg7d} period="7D" compact />}
         </span>
 
         <span className="sets-v2-card-spark" aria-hidden>
-          {!unpriced && spark.length >= 2 ? (
-            <SparkSVG data={spark} up={(set.chg30d ?? set.chg7d ?? 0) >= 0} h={34} />
+          {singlesIndexed && spark.length >= 2 ? (
+            <SparkSVG data={spark} up={sparkUp} h={34} />
           ) : (
             <span className="sets-v2-spark-empty" />
           )}
         </span>
 
         <span className="sets-v2-card-stats">
-          <span><small>Unique</small><strong>{set.catalogCardCountKnown === false ? "—" : unique.toLocaleString()}</strong></span>
-          <span><small>Printings</small><strong>{set.catalogCardCountKnown === false ? "—" : printings.toLocaleString()}</strong></span>
-          <span><small>Priced</small><strong>{unpriced ? "—" : `${priced.toLocaleString()} / ${printings.toLocaleString()}`}</strong></span>
+          {catalogProduct ? (
+            <>
+              <span><small>Inclusions</small><strong>{set.catalogCardCountKnown === false ? "—" : unique.toLocaleString()}</strong></span>
+              <span><small>Count status</small><strong>{set.catalogCardCountKnown === false ? "Pending" : "Known"}</strong></span>
+              <span><small>Market</small><strong>{sealedMarket ? "Sealed" : "—"}</strong></span>
+            </>
+          ) : (
+            <>
+              <span><small>{uniqueKnown ? "Unique" : "Catalog rows"}</small><strong>{uniqueKnown ? unique.toLocaleString() : printings.toLocaleString()}</strong></span>
+              <span><small>Printings</small><strong>{printings.toLocaleString()}</strong></span>
+              <span><small>Priced</small><strong>{singlesIndexed ? `${priced.toLocaleString()} / ${printings.toLocaleString()}` : "—"}</strong></span>
+            </>
+          )}
         </span>
       </span>
     </Link>
@@ -811,7 +836,7 @@ export default function SetsClient({
                 <option value="price:desc">Highest index</option>
                 <option value="chg7d:desc">Best 7D change</option>
                 <option value="chg30d:desc">Best 30D change</option>
-                <option value="uniqueCards:desc">Most unique cards</option>
+                <option value="uniqueCards:desc">Largest catalog</option>
                 <option value="code:asc">Set code</option>
                 <option value="name:asc">Set name</option>
               </select>
@@ -852,8 +877,8 @@ export default function SetsClient({
         <summary>How the set index and counts work</summary>
         <div>
           <p><strong>Singles index</strong> is the sum of current TCG market prices for every priced printing in a release. It is a comparable basket, not sealed-box value or market capitalization.</p>
-          <p><strong>Unique cards</strong> collapses variants that share a printed card number. <strong>Printings</strong> includes alternate art and other catalog variants; priced coverage shows how many of those rows currently have market data.</p>
-          <p>Category sparklines use stored weekly set-index snapshots. Official promotional products without reliable price membership stay clearly separated as catalog profiles.</p>
+          <p>When available, <strong>unique cards</strong> collapses variants that share a printed card number. Otherwise the interface labels the source count as <strong>catalog rows</strong>. Printings include alternate art and other catalog variants; priced coverage shows how many rows currently have market data.</p>
+          <p>History charts use stored weekly set-index snapshots. Sealed promotional-product prices are labeled separately and never enter the singles index.</p>
         </div>
       </details>
 

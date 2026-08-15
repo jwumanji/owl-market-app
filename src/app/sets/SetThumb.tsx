@@ -79,7 +79,7 @@ export default function SetThumb({
           <Image
             src={imgUrl}
             alt={productImage ? `${code} product art` : `${code} representative card`}
-            className={productImage ? "is-product-image" : undefined}
+            className={productImage ? "is-product-image" : "is-card-image"}
             width={sz.w}
             height={sz.h}
             priority={priority}
